@@ -61,7 +61,7 @@ flowchart LR
 
 | 扫描线索 | 建议提取信息 | 注意事项 |
 |---|---|---|
-| README.md、.git | 说明、当前代码版本 | 当前提交不能代替历史训练提交 |
+| README.md、.git、logs/、debug_sum/ | 说明、当前代码版本 | 当前提交不能代替历史训练提交 |
 | train.py、pyproject.toml、requirements.txt | 训练入口和依赖线索 | 只解析，不执行 |
 | experiments/index.csv、runs/ | 实验清单和原生运行目录 | 两处可能指向同一次训练 |
 | dataset/、data/ | 数据位置 | 路径不足以证明数据版本 |
