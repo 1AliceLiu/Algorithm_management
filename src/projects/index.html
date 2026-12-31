@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>项目管理 · ESG</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f5f7f9;color:#182e36;font:15px/1.65 "Segoe UI","Microsoft YaHei",sans-serif}
+header{background:#112e38;color:white}nav,main{width:min(1140px,93%);margin:auto}nav,.bar{display:flex;align-items:center;gap:16px;flex-wrap:wrap}
+nav{height:68px}nav a{color:white}nav strong{letter-spacing:2px;color:#69e4c6}nav small,.push{margin-left:auto}
+main{padding:36px 0}h1,h2{margin:0;font-size:28px}h2{font-size:18px}a{color:#007366;text-decoration:none}a:hover{text-decoration:underline}
+section{margin:20px 0;background:white;border:1px solid #dce5e9;border-radius:12px;padding:22px;overflow:auto}
+input,select,textarea,button,.btn{font:inherit;color:inherit;background:white;border:1px solid #cbd7dc;border-radius:7px;padding:8px 13px;max-width:100%}
+button,.btn{cursor:pointer;background:#007566;color:white;border-color:transparent}button:hover,.btn:hover{background:#00574d}
+input[readonly]{background:#f4f6f7}table{width:100%;border-collapse:collapse;text-align:left}td,th{padding:14px 10px;border-bottom:1px solid #e8edef;min-width:93px}
+th,.muted,small{font-size:13px;color:#607780;font-weight:400}nav small{color:#bbd3d8}small{display:block}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(280px,100%),1fr));gap:18px}
+.grid :is(input,select,textarea){width:100%;margin-top:5px}.wide{grid-column:1/-1}
+mark{display:inline-block;border-radius:5px;background:#e7f6f1;color:#006452;padding:2px 7px;font-size:13px;margin:2px}
+.empty{text-align:center;padding:48px 0}code{font-size:13px}td,.grid,h1{overflow-wrap:anywhere}td:first-child{min-width:170px}
+.danger{color:#ae3026}button.danger{color:white;background:#a6342a}
+</style>
+<header><nav><strong>ESG</strong><a href="/">项目管理</a><a href="/scan">扫描候选</a><small>{{ host }} · P0.1</small></nav></header>
+<main>
+{% set states=['待核实','研发中','维护中','已归档'] %}
+{% set params=request.query_params %}
+{% macro stats(meta) %}{{ meta.get('rows') if meta.get('rows') is not none else '待核实' }}{% endmacro %}
+{% if view=='list' %}
+<div class="bar"><h1>项目总览</h1><span class="muted">{{ items|length }} / {{ rows|length }} 个项目</span><a class="push" href="/scan">从候选登记</a><a class="btn" href="/new">＋ 手动注册</a></div>
+<section><form class="bar"><input name="q" aria-label="搜索" placeholder="搜索名称、编码或标签" value="{{ params.get('q','') }}">
+{% for key,label,options in [('task','任务类型',tasks),('owner','负责人',owners),('status','状态',states)] %}
+<select name="{{key}}" aria-label="{{label}}"><option value="">全部{{label}}</option>{% for v in options %}<option {{'selected' if params.get(key)==v}}>{{v}}</option>{% endfor %}</select>
+{% endfor %}<button>筛选</button><a href="/">重置</a></form></section>
+<section>{% if items %}
+<table><thead><tr>{% for h in ['项目 / 编码','任务类型','负责人','索引行数','已导入运行','已核实模型','项目状态','操作'] %}<th>{{h}}</th>{% endfor %}</tr></thead>
+{% for x in items %}<tr><td><a href="/projects/{{ x.id }}"><b>{{ x.name }}</b></a><small>{{x.code}}</small></td>
+<td>{{x.tasks}}</td><td>{{x.owner or '待核实'}}</td><td>{{stats(catalog.get(x.path,{}))}}</td><td>未接入</td><td>未接入</td><td><mark>{{x.status}}</mark></td>
+<td><a class="danger" href="/projects/{{x.id}}?confirm=true" aria-label="删除 {{x.name}}">删除</a></td></tr>{% endfor %}</table>
+{% else %}<div class="empty"><h2>{{'没有匹配的项目' if rows else '从第一个项目开始'}}</h2><p class="muted">候选只展示来源线索，确认登记后才会加入台账。</p><a class="btn" href="/scan">查看扫描候选 →</a></div>{% endif %}</section>
+{% elif view=='scan' %}
+<div class="bar"><h1>扫描候选</h1><a class="push" href="/">返回总览</a></div>
+<p class="muted">只读快照 · {{stamp}} UTC · 显示带项目线索的目录。名称建议来自 README 标题或目录名，Git 引用仅代表扫描时的工作目录。</p>
+<section><table><thead><tr><th>候选项目 / 来源目录</th><th>文件线索</th><th>索引行数</th><th>操作</th></tr></thead>
+{% for path,m in catalog.items() if m.hints or known.get(path)=='待登记' %}
+<tr><td><b>{{m.title or path.split('/')[-1]}}</b><small>{{path}}</small><code>{{m.git[:10]}}</code></td>
+<td>{% for h in m.hints %}<mark>{{h}}</mark>{% endfor %}<small>{{m.warning}}</small></td><td>{{stats(m)}}</td><td>
+{% if path in known and known[path]!='待登记' %}已登记{% else %}<a href="/new?{{ {'path':path}|urlencode }}">{{'重新登记' if path in known else '核对登记'}} →</a>{% endif %}</td></tr>{% endfor %}
+</table></section>
+{% elif view=='confirm' %}
+<h1>确认从项目管理中删除？</h1>
+<section><h2>{{p.name}} · {{p.code}}</h2><code>{{p.path}}</code>
+<p>项目将退回扫描候选。已填资料、历史关联和服务器文件均保留。重新登记时需重新确认项目状态。</p>
+<form class="bar" method="post" action="/projects/{{p.id}}/return">
+<input type="hidden" name="token" value="{{token}}"><input type="hidden" name="revision" value="{{p.revision}}">
+<a class="btn" href="/">取消</a><button class="danger">确认删除并退回候选</button></form></section>
+{% elif view=='form' %}
+{% set restore = p.status=='待登记' %}
+<h1>{{'重新登记项目' if restore else '编辑项目' if p.id else '注册项目'}}</h1><p class="muted">{{host}} · 请核对实际项目目录、业务含义和任务类型。负责人不明可留空。请勿填写凭据。</p>
+<section><form method="post" action="/save" class="grid">
+{% if restore %}<input type="hidden" name="restore" value="true">{% endif %}
+<input type="hidden" name="token" value="{{token}}"><input type="hidden" name="key" value="{{p.id or 0}}"><input type="hidden" name="revision" value="{{p.revision or 0}}">
+<label class="wide">项目目录 *
+{% if p.id %}<input readonly name="path" value="{{p.path}}">{% else %}<select name="path" required><option value="">选择授权目录</option>{% for path in catalog %}<option {{'selected' if p.path==path}}>{{path}}</option>{% endfor %}</select>{% endif %}</label>
+{% for k,label in [('code','项目编码'),('name','中文名'),('tasks','任务类型（多项用逗号分隔）'),('owner','负责人'),('category','业务分类'),('framework','算法框架'),('git_ref','Git 引用'),('tags','标签')] %}
+<label>{{label}}{{' *' if k in ['code','name','tasks']}}<input name="{{k}}" maxlength="160" value="{{p[k]}}" {{'required' if k in ['code','name','tasks']}} {% if k=='code' %}pattern="[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}" title="以字母或数字开头，可含点、下划线和短横线，最多 64 位" {{'readonly' if p.id}}{% endif %}></label>
+{% endfor %}
+<label>项目状态<select name="status" required>{% if restore %}<option value="">请重新选择状态</option>{% endif %}{% for s in states if (p.id and not restore) or s!='已归档' %}<option {{'selected' if p.status==s}}>{{s}}</option>{% endfor %}</select></label>
+<label class="wide">项目描述<textarea rows="3" maxlength="1200" name="description">{{p.description}}</textarea></label>
+<div class="wide bar"><button>{{'确认重新登记' if restore else '保存修改' if p.id else '确认登记'}}</button><a href="{{'/scan' if restore else '/'}}">取消</a>{% if p.id and not restore %}<small>选择“已归档”并保存即可归档，源目录与历史关联保留。</small>{% endif %}</div>
+</form></section>
+{% else %}
+{% set m=catalog.get(p.path,{}) %}
+<div class="bar"><h1>{{p.name}}</h1><mark>{{p.status}}</mark><a class="push" href="/">返回总览</a><a class="btn" href="?edit=true">编辑 / 归档</a><a class="danger" href="?confirm=true">删除</a></div>
+<section><h2>概览</h2><p>{{p.description or '暂无项目描述'}}</p><div class="grid">
+{% for k,l in [('code','项目编码'),('owner','负责人'),('category','业务分类'),('tasks','任务类型'),('framework','框架'),('tags','标签'),('host','主机'),('path','目录'),('git_ref','登记 Git 引用'),('created_at','创建时间')] %}
+<div><small>{{l}}</small>{{p[k] or '待核实'}}</div>{% endfor %}</div></section>
+<section class="grid"><div><small>数据引用 · 目录线索</small>{% for h in m.hints if h in ['data','dataset'] %}{{h}}/ {% else %}待核实{% endfor %}</div>
+<div><small>实验索引行数</small>{{stats(m)}}</div><div><small>已导入运行</small>未接入</div><div><small>已核实模型版本</small>未接入</div><div><small>评估报告</small>未接入</div><div><small>已知部署记录</small>待核实</div></section>
+{% endif %}
+</main></html>
