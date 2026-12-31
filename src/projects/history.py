@@ -1,0 +1,115 @@
+"""P0.2: append-only run revisions and import receipts."""
+from collections import Counter
+import hashlib
+import json
+
+from fastapi import HTTPException
+from psycopg.types.json import Jsonb
+
+STATES = {
+    "locked_baseline_eval_completed": ("基线", "基线已评估"),
+    "evaluated_on_fixed_independent_test": ("已完成", "独立测试完成"),
+    "completed_training_not_yet_evaluated_on_independent_test": ("已完成", "待独立测试"),
+    "lr_ablation_completed_old_scene_evaluated_test_not_evaluated": ("已完成", "部分评估完成"),
+    "completed": ("已完成", "待核实"),
+}
+ACTIONS = ("新增", "更新", "跳过", "冲突", "异常")
+
+
+def setup(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS import_jobs(
+        id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+        project_id bigint NOT NULL REFERENCES projects(id),
+        created_at timestamptz NOT NULL DEFAULT now(),
+        source_hash text NOT NULL, receipt jsonb NOT NULL)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS runs(
+        project_id bigint NOT NULL REFERENCES projects(id), run_id text NOT NULL,
+        revision integer NOT NULL, batch_id bigint NOT NULL REFERENCES import_jobs(id),
+        payload jsonb NOT NULL, PRIMARY KEY(project_id,run_id,revision))""")
+
+
+def classify(row, previous):
+    if not previous:
+        return "新增", "首次登记"
+    if previous == row:
+        return "跳过", "内容相同"
+    for key in ("model", "dataset", "epochs", "lr0", "freeze", "device", "config", "task", "group", "date"):
+        old = previous["data"].get(key)
+        if old and old != row["data"].get(key):
+            return "冲突", f"{key} 发生变化，请人工核对"
+    for key, info in previous["files"].items():
+        new = row["files"].get(key, {})
+        if info["state"] == "可读" and new.get("state") != "可读":
+            return "冲突", f"{key} 原有证据不可用"
+        if key == "config" and info.get("sha256") and info["sha256"] != new.get("sha256"):
+            return "冲突", "配置文件内容变化"
+    for key, value in previous["parameters"].items():
+        if "SHA-256" in key and value != row["parameters"].get(key):
+            return "冲突", "权重报告摘要变化，请核对产物版本"
+    return "更新", "保存新修订，保留旧记录"
+
+
+def preview(db, project, source):
+    current = {r["run_id"]: r for r in db.execute(
+        """SELECT DISTINCT ON (run_id) run_id,revision,payload FROM runs
+           WHERE project_id=%s ORDER BY run_id,revision DESC""", (project["id"],))}
+    rows = source["rows"]
+    counts = Counter(r["data"]["run_id"] for r in rows if "data" in r)
+    plan = []
+    changes = []
+    for item in rows:
+        line = item["line"]
+        data = item.get("data", {})
+        uid = data.get("run_id", "")
+        training = evaluation = ""
+        index_id = data.get("index_id")
+        legacy = current.get(index_id)
+        ambiguous = False
+        if legacy and index_id != uid:
+            old_dir = legacy["payload"].get("directory")
+            if index_id in counts or uid in current or not old_dir or old_dir not in (uid, item.get("original")):
+                ambiguous = True
+            else:
+                uid = index_id
+                data = dict(data, run_id=uid)
+        old = current.get(uid, {})
+        version = old.get("revision", 0)
+        if "error" in item:
+            action, reason = "异常", item["error"]
+            payload = {}
+        else:
+            status = data["status"]
+            training, evaluation = STATES.get(status, ("待核实", "待核实"))
+            if status.startswith("stopped_after_"):
+                training = "已停止"
+            payload = dict(item, data=data, training=training, evaluation=evaluation)
+            del payload["line"]
+            if item.get("conflict"):
+                action, reason = "冲突", item["conflict"]
+            elif ambiguous or counts[item["data"]["run_id"]] > 1:
+                action, reason = "冲突", "运行编号重复或与旧目录不一致"
+            else:
+                action, reason = classify(payload, old.get("payload"))
+            if action in ("新增", "更新"):
+                changes.append((uid, version + 1, payload))
+        plan.append(dict(line=line, uid=uid, action=action, reason=reason, version=version,
+                         training=training, evaluation=evaluation))
+    digest = hashlib.sha256(json.dumps([project["id"], project["revision"], source, plan],
+                                       sort_keys=True).encode()).hexdigest()
+    return dict(plan=plan, changes=changes, digest=digest,
+                counts={k: sum(p["action"] == k for p in plan) for k in ACTIONS})
+
+
+def confirm(db, project, source, digest):
+    result = preview(db, project, source)
+    if digest != result["digest"]:
+        raise HTTPException(409, "快照、项目或运行记录已更新，请重新预览")
+    receipt = dict(plan=result["plan"], counts=result["counts"])
+    job = db.execute("""INSERT INTO import_jobs(project_id,source_hash,receipt)
+                         VALUES (%s,%s,%s) RETURNING id""",
+                     (project["id"], source["sha256"], Jsonb(receipt))).fetchone()
+    for uid, revision, payload in result["changes"]:
+        db.execute("""INSERT INTO runs(project_id,run_id,revision,batch_id,payload)
+                       VALUES (%s,%s,%s,%s,%s)""",
+                   (project["id"], uid, revision, job["id"], Jsonb(payload)))
+    return job["id"]

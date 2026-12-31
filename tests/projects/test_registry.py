@@ -91,6 +91,44 @@ uvicorn.run(app.app, port=0, access_log=False)""" % str(p / "projects.json")
         assert 'name="restore"' in html and 'value="Team"' in html and "Edited&lt;script&gt;" in html
         assert "维护中" in call("/save", dict(data, restore="true"))
         assert "已登记" in call("/scan") and "Edited" in call("/projects/1")
+        url = "/projects/1/history"
+        def preview():
+            return re.search('name="digest" value="([^"]+)"', call(url))[1]
+
+        snap = p / "imports.json"
+        item = dict(line=2, data=dict(run_id="abc", status="completed", model="test"),
+                    files={}, metrics={}, parameters={})
+        source = dict(rows=[item, dict(line=3, error="列数异常")], sha256="test")
+        def refresh():
+            snap.write_text(json.dumps(dict(source="run/detect", projects={path: source})))
+
+        refresh()
+        detail = "/projects/1/results?uid=abc&line=2"
+        call(detail, status=401, login=False)
+        call(detail + "&image=bad", status=404)
+        call("/projects/1/results?uid=unknown&line=2", status=404)
+        assert "混淆矩阵" in call(detail)
+        first = dict(token=token, digest=preview())
+        call(url, first, 401, login=False)
+        call(url, dict(first, token="bad"), 403)
+        item["data"]["model"] = "changed"
+        refresh()
+        call(url, first, 409)
+        html = call(url, dict(token=token, digest=preview()))
+        assert "已导入运行 · 1" in html and "异常 1" in html and "跳过 1" in html
+        assert "修订 1" in call("/projects/1/results?uid=abc&revision=1")
+        item["metrics"]["score"] = 0.7
+        refresh()
+        update = dict(token=token, digest=preview())
+        assert "修订 2" in call(url, update)
+        call(url, update, 409)
+        item["data"]["model"] = "other"
+        refresh()
+        assert "冲突 1" in call(url) and "确认导入" not in call(url)
+        item.update(data=dict(run_id="run/detect/train", index_id="abc", status="completed"))
+        refresh()
+        assert "冲突 1" in call(url) and "确认导入" not in call(url)
+        print("PASS: import authorization, stale preview, revisions, duplicate, error and conflict")
         print("PASS: registry, archive, confirmation, auth, stale requests, missing path rollback, return and re-register")
     finally:
         proc.terminate()

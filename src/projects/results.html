@@ -1,0 +1,30 @@
+{% from 'experiment.html' import plot, datasets, metrics with context %}
+<div class="bar"><h1>{{p.name}} · 实验结果</h1><a class="push" href="/projects/{{p.id}}/history">← 历史实验</a></div>
+<p><b>{{item.data.run_id}}</b> · {{'修订 ' ~ revision if revision else '预览 · 目录第 ' ~ item.line ~ ' 行'}}</p>
+<section class="records"><h2>数据与评估范围</h2>{{datasets(item)}}</section>
+<section class="records"><h2>训练报告</h2>
+<p>{{p.path}}/{{item.directory or '训练目录待核实'}}<small>以下图表来自本次训练目录，使用训练时的验证口径。点击图片在新窗口查看原图。</small></p>
+{{plot(item,'results.png','训练损失与验证指标',line,revision)}}
+<div class="plots">
+{% for file,title in [('BoxF1_curve.png','F1 与置信度'),('BoxPR_curve.png','精确率与召回率'),('BoxP_curve.png','精确率与置信度'),('BoxR_curve.png','召回率与置信度'),('confusion_matrix.png','混淆矩阵 · 样本数'),('confusion_matrix_normalized.png','混淆矩阵 · 归一化')] %}
+{{plot(item,file,title,line,revision)}}{% endfor %}</div>
+{{plot(item,'labels.jpg','训练标签分布',line,revision)}}</section>
+<section class="records"><h2>训练样本</h2>
+<small>批次图片来自当前实验目录的最新快照，点击可查看原图。</small>
+<div class="plots training">
+{% for i in range(3) %}{{plot(item, 'train_batch' ~ i ~ '.jpg', '训练批次 ' ~ i, line, revision)}}{% endfor %}
+</div></section>
+<section class="records"><h2>验证集对比</h2>
+{% for i in range(3) %}
+<h3>验证批次 {{i}}</h3>
+<div class="plots">
+{{plot(item, 'val_batch' ~ i ~ '_labels.jpg', '真实标注', line, revision)}}
+{{plot(item, 'val_batch' ~ i ~ '_pred.jpg', '模型预测', line, revision)}}
+</div>
+{% endfor %}</section>
+<section class="records"><h2>报告指标</h2>{{metrics(item)}}</section>
+{% set epochs=item.metrics.get('逐轮',[]) %}
+{% if epochs %}<section class="records"><h2>逐轮记录 · {{epochs|length}} 轮</h2>
+<small>{{item.files.get('epochs',item.files.get('results',{})).path}}</small>
+<div class="scroll"><table><thead><tr><th>epoch</th>{% for k in columns %}<th>{{k}}</th>{% endfor %}</tr></thead>
+{% for row in epochs %}<tr><td>{{row.get('epoch','—')}}</td>{% for k in columns %}<td>{{row.get(k,'—')}}</td>{% endfor %}</tr>{% endfor %}</table></div></section>{% endif %}

@@ -1,4 +1,8 @@
 import json
+import hashlib
+import mimetypes
+import re
+import stat
 import os
 import posixpath
 import secrets
@@ -9,10 +13,12 @@ import psycopg
 from fastapi import Depends, FastAPI, Form, HTTPException, Request
 from fastapi.responses import RedirectResponse, Response
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
+from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from psycopg.rows import dict_row
 from starlette.middleware.trustedhost import TrustedHostMiddleware
+from . import history
 
 templates = Jinja2Templates(directory=Path(__file__).parent)
 catalog = Path("/catalog/projects.json")
@@ -41,17 +47,20 @@ async def startup(app):
             git_ref text NOT NULL, tags text NOT NULL, status text NOT NULL,
             created_at timestamptz NOT NULL DEFAULT now(), revision integer NOT NULL DEFAULT 1,
             UNIQUE(host,path), UNIQUE(code))""")
+        history.setup(db)
     yield
 
 
 app = FastAPI(lifespan=startup, dependencies=[Depends(auth)], openapi_url=None)
+mimetypes.add_type("font/woff2", ".woff2")
+app.mount("/fonts", StaticFiles(directory=Path(__file__).with_name("fonts")), name="fonts")
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1"])
 
 
 @app.middleware("http")
 async def headers(request, call_next):
     response = await call_next(request)
-    response.headers["Cache-Control"] = "no-store"
+    response.headers["Cache-Control"] = "public, max-age=86400" if request.url.path.startswith("/fonts/") else "no-store"
     response.headers["Content-Security-Policy"] = "default-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'; form-action 'self'"
     return response
 
@@ -87,7 +96,8 @@ def render(request, view, **data):
 @app.get("/")
 def index(request: Request, q: str = "", task: str = "", owner: str = "", status: str = ""):
     with connect() as db:
-        rows = db.execute("SELECT * FROM projects WHERE status <> '待登记' ORDER BY id DESC").fetchall()
+        rows = db.execute("""SELECT p.*, (SELECT count(DISTINCT run_id) FROM runs WHERE project_id=p.id) AS total
+                             FROM projects p WHERE status <> '待登记' ORDER BY id DESC""").fetchall()
     items = [p for p in rows if (not status or status == p["status"])
              and (not owner or owner == (p["owner"] or "待核实"))
              and (not task or task in p["tasks"].split(","))
@@ -120,12 +130,96 @@ def new(request: Request, path: str = ""):
 @app.get("/projects/{key}")
 def project(request: Request, key: int, edit: bool = False, confirm: bool = False):
     with connect() as db:
-        p = db.execute("SELECT * FROM projects WHERE id=%s", (key,)).fetchone()
+        p = db.execute("""SELECT p.*, (SELECT count(DISTINCT run_id) FROM runs WHERE project_id=p.id) AS total
+                          FROM projects p WHERE id=%s""", (key,)).fetchone()
     if not p or p["status"] == "待登记":
         raise HTTPException(404, "项目不存在")
     if confirm:
         return render(request, "confirm", p=p)
     return render(request, "form" if edit else "detail", p=p)
+
+
+def import_snapshot():
+    try:
+        snapshot = json.loads(catalog.with_name("imports.json").read_text())
+        return snapshot if snapshot.get("source") == "run/detect" else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def figure(digest: str):
+    if not re.fullmatch("[a-f0-9]{64}", digest):
+        raise HTTPException(404)
+    try:
+        fd = os.open(catalog.parent / "figures" / digest, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as f:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise HTTPException(404)
+            raw = f.read(4 * 1024 * 1024 + 1)
+    except OSError:
+        raise HTTPException(404)
+    if hashlib.sha256(raw).hexdigest() != digest or not raw.startswith((b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n")):
+        raise HTTPException(404)
+    return Response(raw, media_type="image/png" if raw.startswith(b"\x89") else "image/jpeg",
+                    headers={"X-Content-Type-Options": "nosniff"})
+
+
+@app.get("/projects/{key}/results")
+def results(request: Request, key: int, uid: str, line: int = 0, revision: int = 0, image: str = ""):
+    with connect() as db:
+        p = db.execute("SELECT * FROM projects WHERE id=%s AND status <> '待登记'", (key,)).fetchone()
+        if not p or (not revision and p["status"] == "已归档"):
+            raise HTTPException(404)
+        source = import_snapshot().get("projects", {}).get(p["path"], {})
+        if revision:
+            row = db.execute("SELECT payload FROM runs WHERE project_id=%s AND run_id=%s AND revision=%s",
+                             (key, uid, revision)).fetchone()
+            item = row and row["payload"]
+        else:
+            item = next((r for r in source.get("rows", []) if r["line"] == line
+                         and r.get("data", {}).get("run_id") == uid), None)
+    if not item:
+        raise HTTPException(404, "该记录不可用，请返回历史实验刷新")
+    # Batch images belong to the latest directory snapshot, outside the revision payload.
+    directory = item.get("directory")
+    batches = source.get("batches", {}).get(directory, {})
+    if revision and batches:
+        current = next((r for r in source["rows"] if r.get("directory") == directory), {})
+        if any(item["files"].get(k) != current.get("files", {}).get(k) for k in ("config", "epochs")):
+            batches = {}
+    item = dict(item, figures={**item.get("figures", {}), **batches})
+    if image:
+        if not any(f.get("digest") == image for f in item.get("figures", {}).values()):
+            raise HTTPException(404)
+        return figure(image)
+    epochs = item["metrics"].get("逐轮", [])
+    columns = list(dict.fromkeys(k for row in epochs for k in row if k != "epoch"))
+    return render(request, "results", p=p, item=item, revision=revision, line=line, columns=columns)
+
+
+@app.api_route("/projects/{key}/history", methods=["GET", "POST"])
+def experiments(request: Request, key: int, token: str = Form(""), digest: str = Form(""), batch: int = 0):
+    writing = request.method == "POST"
+    if writing and token != csrf:
+        raise HTTPException(403, "页面已失效，请刷新")
+    with connect() as db:
+        p = db.execute("SELECT * FROM projects WHERE id=%s FOR UPDATE", (key,)).fetchone()
+        if not p or p["status"] == "待登记":
+            raise HTTPException(404, "项目不存在")
+        snap = import_snapshot()
+        source = snap.get("projects", {}).get(p["path"], {})
+        available = "rows" in source and p["status"] != "已归档"
+        if writing:
+            if not available:
+                raise HTTPException(409, "当前项目没有可导入的快照")
+            job = history.confirm(db, p, source, digest)
+            return RedirectResponse(f"/projects/{key}/history?batch={job}", 303)
+        result = history.preview(db, p, source) if available else None
+        runs = db.execute("""SELECT * FROM runs WHERE project_id=%s
+                           ORDER BY run_id,revision DESC""", (key,)).fetchall()
+        jobs = db.execute("SELECT * FROM import_jobs WHERE project_id=%s ORDER BY id DESC", (key,)).fetchall()
+    return render(request, "history", p=p, source=source, result=result, runs=runs,
+                  jobs=jobs, batch=batch, scanned=snap.get("time", "")[:16])
 
 
 @app.post("/projects/{key}/return")

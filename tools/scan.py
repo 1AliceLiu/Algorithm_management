@@ -1,5 +1,4 @@
 """Emit a metadata-only snapshot. Run as an unprivileged OS user."""
-import csv
 import json
 import os
 import re
@@ -8,9 +7,9 @@ from pathlib import Path
 
 ROOTS = (Path("/home/pzq/projects"), Path("/home/lsb"))
 HINTS = ("README.md", ".git", "logs", "debug_sum", "train.py", "pyproject.toml",
-         "requirements.txt", "runs", "data", "dataset", "deploy", "Dockerfile",
+         "requirements.txt", "run", "runs", "data", "dataset", "deploy", "Dockerfile",
          "docker-compose.yml", "compose.yaml", "main.py", "tools", "scripts")
-INDEX = "experiments/index.csv"
+BASE = "run/detect"
 
 
 def regular(path):
@@ -59,13 +58,12 @@ def scan(roots):
                         title = f.readline(120).strip()
                         if re.fullmatch(r"# [\w \u4e00-\u9fff（）()/-]{2,80}", title):
                             item["title"] = title[2:]
-                if not (p / "experiments").is_symlink() and regular(p / INDEX):
-                    hints.append(INDEX)
-                    with (p / INDEX).open(encoding="utf-8-sig", newline="") as f:
-                        rows = csv.DictReader(f, strict=True)
-                        if "run_id" in (rows.fieldnames or []):
-                            item["rows"] = sum(1 for _ in rows)
-            except (OSError, UnicodeError, csv.Error):
+                base = p / BASE
+                if base.is_dir() and base.resolve(strict=True) == base:
+                    hints.append(BASE)
+                    item["rows"] = sum(1 for d in base.iterdir() if not d.is_symlink()
+                                       and d.is_dir() and not d.name.startswith("."))
+            except (OSError, UnicodeError, RuntimeError):
                 item["warning"] = "部分元数据无法读取，请复核"
     return projects
 

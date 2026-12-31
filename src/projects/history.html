@@ -1,0 +1,38 @@
+{% macro totals(counts) %}
+{% for k,v in counts.items() %}<mark>{{k}} {{v}}</mark>{% endfor %}
+{% endmacro %}
+{% from 'experiment.html' import evidence, result_link with context %}
+<div class="bar"><h1>{{p.name}} · 历史实验</h1><a class="push" href="/projects/{{p.id}}">返回项目</a></div>
+<section class="records"><table><tr><th>主机</th><td>{{host}}</td><th>项目目录</th><td>{{p.path}}</td></tr>
+<tr><th>导入来源</th><td>{{p.path}}/run/detect/</td><th>扫描时间</th><td>{{scanned or '暂无'}} UTC</td></tr></table></section>
+{% for job in jobs if job.id==batch %}<section role="status">批次 #{{job.id}} 已完成 {{totals(job.receipt.counts)}}</section>{% endfor %}
+<section class="records"><h2>导入预览</h2>
+{% if result %}
+{% for note in source.warnings %}<p class="muted">{{note}}</p>{% endfor %}
+<p>{{totals(result.counts)}} · 实验目录 {{result.plan|length}} 个 · CSV 数据行 {{source.index_count if source.get("index_count") is not none else "-"}}</p>
+<table><thead><tr><th>实验目录 / 序号</th><th>训练 / 评估</th><th>结果</th></tr></thead>
+{% for row in result.plan %}{% set item=source.rows[loop.index0] %}
+<tr><td><b>{{row.uid or item.directory or '无编号'}}</b><small>第 {{row.line}} 行</small>{% if row.action in ("冲突","异常") %}<small>{{row.reason}}</small>{% endif %}</td>
+<td>{{row.training}}<small>{{row.evaluation}}</small></td>
+<td>{% if item.data %}{{result_link(item,row.line)}}{% endif %}</td></tr>
+{% if item.data %}<tr><td colspan="3">{{evidence(item,row.line)}}</td></tr>{% endif %}
+{% endfor %}</table>
+<p>仅写入新增和更新项。冲突和异常行请核对来源，再刷新快照。重复导入不会增加运行数。</p>
+{% if result.changes %}
+<form method="post" action="/projects/{{p.id}}/history">
+<input type="hidden" name="token" value="{{token}}"><input type="hidden" name="digest" value="{{result.digest}}">
+<button>确认导入 {{result.changes|length}} 条</button></form>
+{% else %}本次无可写入记录。{% endif %}
+{% elif p.status=='已归档' %}已归档项目只允许查看历史。
+{% else %}<p>{{source.error or '暂无可用快照。请刷新目录快照。'}}</p>{% endif %}
+</section>
+<section><h2>已导入运行 · {{runs|map(attribute='run_id')|unique(case_sensitive=true)|list|length}}</h2>
+{% for r in runs %}{% set v=r.payload %}
+<table><tr><td>{{r.run_id}} · 修订 {{r.revision}} · 批次 #{{r.batch_id}}</td><td>{{v.training}} / {{v.evaluation}}</td><td>{{result_link(v,0,r.revision)}}</td></tr>
+<tr><td colspan="3">{{evidence(v,0,r.revision)}}</td></tr></table>
+{% else %}<p>尚未导入实验。</p>{% endfor %}</section>
+<section><h2>导入批次</h2>
+{% for job in jobs %}<details><summary>#{{job.id}} · {{job.created_at}} {{totals(job.receipt.counts)}}</summary>
+<small>快照 SHA-256 · {{job.source_hash}}</small>
+{% for row in job.receipt.plan %}<table><tr><td>第 {{row.line}} 行</td><td>{{row.uid}}</td><td>{{row.action}}</td><td>{{row.reason}}</td></tr></table>{% endfor %}</details>
+{% else %}暂无批次{% endfor %}</section>
