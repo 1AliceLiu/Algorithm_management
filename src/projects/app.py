@@ -24,7 +24,7 @@ from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from psycopg.rows import dict_row
 from starlette.middleware.trustedhost import TrustedHostMiddleware
-from . import compare, datasets, history, models, quality
+from . import compare, datasets, history, models, quality, splits
 from .batch_view import batch_row
 
 templates = Jinja2Templates(directory=Path(__file__).parent)
@@ -79,6 +79,7 @@ async def startup(app):
         models.setup(db)
         datasets.setup(db)
         quality.setup(db)
+        splits.setup(db)
     app.state.quality_loop = asyncio.get_running_loop()
     app.state.quality_wake = asyncio.Event()
     dispatcher = asyncio.create_task(quality.dispatch(connect, app.state.quality_wake))
@@ -501,6 +502,7 @@ def checkpoint_proof(run, role, digest):
 
 datasets.register(app, connect, render, check_token, preview_key)
 quality.register(app, connect, render, check_token)
+splits.register(app, connect, render, check_token, preview_key)
 
 
 @app.post("/projects/{key}/models/check")

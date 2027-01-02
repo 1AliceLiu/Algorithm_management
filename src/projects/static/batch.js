@@ -7,7 +7,7 @@ function showNotice(message, onConfirm) {
   notice.showModal();
 }
 
-for (const form of document.querySelectorAll("form[data-draft]")) {
+function bindDraft(form) {
   const discard = form.dataset.discard;
   if (discard) {
     form.querySelector("button").onclick = () => showNotice(
@@ -28,6 +28,14 @@ for (const form of document.querySelectorAll("form[data-draft]")) {
         else location.assign(response.url);
         return;
       }
+      if (response.ok && form.hasAttribute("data-split")) {
+        const page = new DOMParser().parseFromString(await response.text(), "text/html");
+        const main = page.querySelector("main");
+        bindDraft(main.querySelector("form[data-split]"));
+        document.querySelector("main").replaceWith(main);
+        window.scrollTo(0, 0);
+        return;
+      }
       if (response.status === 403 && response.headers.get("content-type")?.includes("text/html")) {
         showNotice("页面已失效，请刷新后重试");
         return;
@@ -41,6 +49,7 @@ for (const form of document.querySelectorAll("form[data-draft]")) {
     }
   });
 }
+document.querySelectorAll("form[data-draft],form[data-split]").forEach(bindDraft);
 
 for (const form of document.querySelectorAll("form[data-directory]")) {
   form.addEventListener("submit", event => {

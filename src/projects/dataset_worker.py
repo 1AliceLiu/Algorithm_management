@@ -115,6 +115,61 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def subset_index(path):
+    # Use directory entries only. This mount does not grant file-quality access.
+    files = {}
+    def failed(exc):
+        raise exc
+
+    for folder, dirs, names, fd in os.fwalk(path, onerror=failed, follow_symlinks=False):
+        dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+        for name in names:
+            if name.startswith(".") or not name.lower().endswith((".jpg", ".jpeg", ".png", ".txt")):
+                continue
+            ref = str((Path(folder) / name).relative_to(path))
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or len(ref) > 250
+                    or not ref.isprintable() or any(c in ref for c in "\\:?#@")):
+                raise ValueError
+            files[ref] = (info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+            if len(files) > 200000:
+                raise ValueError
+    rows = []
+    for ref in sorted(files):
+        if ref.lower().endswith(".txt"):
+            continue
+        parts = list(Path(ref).with_suffix(".txt").parts)
+        if len(parts) > 1 and parts[-2] in ("image", "images"):
+            parts[-2] = "label" if parts[-2] == "image" else "labels"
+        label = "/".join(parts)
+        rows.append(dict(line=len(rows)+1, image_ref=ref, label_ref=label if label in files else "",
+                         source_key=sha(ref.encode())))
+    if not rows or len(rows) > 100000:
+        raise ValueError
+    return dict(rows=rows, stamp=sha(json.dumps(files, sort_keys=True).encode()))
+
+
+@api.get("/subset-sources")
+def subset_sources(project_id: int, revision: int):
+    return [g["source_id"] for g in sources(project_id, revision) if "snapshot" in g
+            and (Path("/subset") / str(project_id) / g["source_id"]).is_dir()]
+
+
+@api.get("/subset")
+def subset(project_id: int, revision: int, source_id: Code):
+    grant = next((g for g in sources(project_id, revision)
+                  if g["source_id"] == source_id and "snapshot" in g), None)
+    if not grant:
+        raise HTTPException(403, "未授权的子集目录")
+    path = Path("/subset") / str(project_id) / source_id
+    try:
+        if path.is_symlink() or not os.statvfs(path).f_flag & os.ST_RDONLY:
+            raise ValueError
+        return dict(grant=grant, **subset_index(path))
+    except (OSError, ValueError):
+        raise HTTPException(422, "子集目录未挂载、为空或已变化")
+
+
 def manifest(data):
     reader = csv.reader(io.StringIO(data.decode("utf-8-sig"), newline=""), strict=True)
     if next(reader, None) != COLUMNS or b"\0" in data:

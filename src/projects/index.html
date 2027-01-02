@@ -162,6 +162,8 @@ html:has(#viewer[open]){overflow:hidden}
 {% include 'datasets.html' %}
 {% elif view=='quality' %}
 {% include 'quality.html' %}
+{% elif view=='splits' %}
+{% include 'splits.html' %}
 {% elif view=='history' %}
 {% include 'history.html' %}
 {% elif view=='results' %}
@@ -240,7 +242,7 @@ html:has(#viewer[open]){overflow:hidden}
 </section>
 {% endif %}
 </main>
-{% if view in ('datasets','quality') %}
+{% if view in ('datasets','quality','splits') %}
 <dialog id="draft-notice" aria-labelledby="draft-message">
 <form method="dialog"><button aria-label="关闭" autofocus>×</button></form>
 <p id="draft-message"></p><button class="danger" hidden>确认取消</button>

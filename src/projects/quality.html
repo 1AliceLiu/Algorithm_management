@@ -21,7 +21,7 @@
 {% if job.error %}<p role="alert">{{job.error}}</p>{% endif %}
 <div style="overflow:auto"><table><thead><tr><th>批次</th><th>来源</th><th>行数</th><th>用途</th>{% if summary %}<th>类别核验</th>{% endif %}</tr></thead>
 {% for b in batches if not report or (b.id|string) in (summary.details if summary else {}) %}
-<tr><td><a href="{{root}}/{{ds.id}}/batches/{{b.id}}">{{b.id}} · R{{b.revision}}</a></td><td>{{b.permission.folder or b.source_id}}</td><td>{{b.total}}</td><td>{{b.metadata.purpose}}</td>
+<tr><td><a href="{{root}}/{{ds.id}}/batches/{{b.id}}">{{b.id}} · R{{b.revision}}</a> <a class="btn" href="{{root}}/{{ds.id}}/batches/{{b.id}}/split">划分与追加</a></td><td>{{b.permission.folder or b.source_id}}</td><td>{{b.total}}</td><td>{{b.metadata.purpose}}</td>
 {% if summary %}<td>{{summary.details[b.id|string].mapping}}<small>{{'文件质检' if summary.details[b.id|string].full else '仅索引'}}</small></td>{% endif %}</tr>{% endfor %}</table></div>
 {% if job %}<p>任务 {{job.id}} · 草稿 R{{job.revision}} · {{job.created_at|hk_time}}</p>
 <small>类别版本 {{job.class_version}}　{{job.rules}}</small>{% if job.rules.startswith('yolo-v1 ') %}<mark>旧版边界统计 · 已停用</mark>{% endif %}{% endif %}</section>

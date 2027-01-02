@@ -1,0 +1,9 @@
+services:
+  dataset-worker:
+    volumes:
+      - type: bind
+        source: ${HELMET_DATA_ROOT:?set approved helmet data directory}/hard-sample
+        target: /subset/2/data--hard-sample-2257dcb5
+        read_only: true
+        bind:
+          create_host_path: false

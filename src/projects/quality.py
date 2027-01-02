@@ -121,7 +121,7 @@ def require_idle(db, key, did, draft, version):
         raise HTTPException(409, "请先取消检查或等待检查结束")
 
 
-def compare(records):
+def compare(records, link=None):
     """Six disjoint bands guarantee a shared band for any distance at most five."""
     exact, buckets, refs, conflicts = {}, defaultdict(list), {}, {}
     comparisons = 0
@@ -131,6 +131,8 @@ def compare(records):
 
         def pair(other, kind, distance=None):
             previous = other[3]
+            if link and kind == "近似帧":
+                link((bid, line), (other[0], other[1]))
             item["issues"].setdefault(kind, [other[0], other[1]])
             previous["issues"].setdefault(kind, loc)
             if distance is not None:

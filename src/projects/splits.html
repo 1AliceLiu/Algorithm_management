@@ -1,0 +1,58 @@
+{% set root='/projects/'~p.id~'/datasets' %}
+{% set url=root~'/'~ds.id~'/batches/'~base.id~'/split' %}
+{% set here=url~'?variant='~variant %}
+{% set head=history[0].version if history else 0 %}
+<div class="bar"><h1>{{p.name}} · 划分与追加</h1><a class="push" href="{{root}}#imported">返回已导入批次</a></div>
+<section>
+<div class="bar"><h2>目标批次 {{base.id}} · R{{base.revision}}</h2>
+{% for v in choices if v %}<a href="{{url}}?variant={{v}}" {% if variant==v %}aria-current="page"{% endif %}>{{v}} 组</a>{% endfor %}
+<mark data-status="待检查">划分草稿 · 禁止训练</mark></div>
+<p>{{p.path}}/{{base.permission.folder or base.source_id}}{% if variant %} / {{variant}}　·　common_test{% endif %}</p>
+<div class="grid"><div>{{profile[0]}}{% if profile[2] %} · {{profile[2]}} 秒{% endif %}</div>
+<div>{% for c in ds.classes %}{{loop.index0}} · {{c}}　{% else %}类别待核实{% endfor %}</div></div>
+{% if history %}<div class="bar"><h3>计划版本</h3>{% for h in history %}<a href="{{here}}&version={{h.version}}" {% if selected.version==h.version %}aria-current="page"{% endif %}>V{{h.version}}</a>{% endfor %}</div>{% endif %}
+</section>
+{% if not pending and p.status!='已归档' and (not history or selected.version==head) %}
+<section><h2>{{'手动载入子数据集' if head else '制定划分计划'}}</h2>
+<form method="post" action="{{url}}" data-split>
+<input type="hidden" name="token" value="{{token}}"><input type="hidden" name="revision" value="{{p.revision}}">
+<input type="hidden" name="head" value="{{head}}"><input type="hidden" name="variant" value="{{variant}}">
+{% if not head %}
+<p>保留已有集合，比例仅用于分配自由组。追加子集默认按独立组约 80% 训练、20% 验证，测试集锁定。</p>
+<div class="grid">
+<label>未分配样本 · 验证比例 (%)<input type="number" min="1" max="99" name="val" required value="10"></label>
+<label>未分配样本 · 测试比例 (%)<input type="number" min="0" max="98" name="test" required value="10"></label>
+<label>追加子集 · 验证比例 (%)<input type="number" min="1" max="99" name="child_val" required value="20"></label></div>
+<p><button>预览划分</button></p>
+{% elif options %}
+<p><label>载入来源　<select name="source" required><option value="">选择已导入批次或服务器目录</option>
+{% for k,v in options.items() %}<option value="{{k}}">{{v}}</option>{% endfor %}</select></label></p>
+<p>子集目标　训练 {{selected.plan.append.train}}%　验证 {{selected.plan.append.val}}%　测试集锁定</p>
+{% if live %}<p><label><input type="checkbox" name="mapping" value="{{ds.classes|join(',')}}"> 确认服务器目录的类别顺序　{% for c in ds.classes %}{{loop.index0}} = {{'no helmet（head）' if p.code=='helmet' and c=='head' else c}}　{% endfor %}</label></p>{% endif %}
+<button>预览追加</button>
+{% else %}<p>暂无可追加的来源</p><a class="btn" href="{{root}}#imports">导入批次</a>{% endif %}
+</form></section>{% endif %}
+{% if selected %}
+{% set s=selected.summary %}
+<section><div class="bar"><h2>{{'追加预览' if pending and head else '划分预览' if pending else '划分结果 · V'~selected.version}}</h2>
+{% if not pending %}<span>{{selected.created_at|hk_time}}</span>{% endif %}</div>
+<p>{{s.folder}}　·　近似候选 {{s.near}}　·　仅索引 {{s.index_only}}　·　保留原归属但需复核 {{s.risks}}</p>
+{% if s.index_only %}<p>仅索引的样本尚未核验图片和标注内容，仍可能存在跨集合重复。</p>{% endif %}
+<table><thead><tr><th>集合</th><th>原有</th><th>本次新增</th><th>合计</th></tr></thead>
+<tbody>{% for k,label in parts.items() %}<tr><td>{% if pending %}{{label}}{% else %}<a class="btn" href="{{here}}&version={{selected.version}}&part={{k}}#members" {% if part==k %}aria-current="page"{% endif %}>{{label}}</a>{% endif %}</td>
+<td>{{s.before.get(k,0)}}</td><td>{{s.added.get(k,0)}}</td><td>{{s.before.get(k,0)+s.added.get(k,0)}}</td></tr>{% endfor %}</tbody></table>
+{% if pending %}<form class="bar" method="post" action="{{url}}" data-split>
+<input type="hidden" name="token" value="{{token}}"><input type="hidden" name="expires" value="{{expires}}"><input type="hidden" name="signature" value="{{signature}}">
+{% for k,v in fields.items() %}<input type="hidden" name="{{k}}" value="{{v}}">{% endfor %}
+<a href="{{here}}">取消</a><button class="push">{{'确认追加' if head else '保存划分计划'}}</button></form>{% endif %}
+</section>
+<section id="members"><div class="bar"><h2>{{'新增预览 · 前 100 行' if pending else '划分明细 · '~total}}</h2>
+{% if not pending %}<a href="{{here}}&version={{selected.version}}#members">全部</a>
+{% if last>1 %}<form class="bar push" action="#members">
+<input type="hidden" name="variant" value="{{variant}}"><input type="hidden" name="version" value="{{selected.version}}"><input type="hidden" name="part" value="{{part}}">
+<label>第 <input type="number" name="page" min="1" max="{{last}}" value="{{page}}" aria-label="页码"> / {{last}} 页</label><button>跳转</button></form>{% endif %}{% endif %}</div>
+<table><thead><tr><th>版本 · 原行</th><th>图片 / 标注</th><th>组</th><th>集合</th><th>状态</th></tr></thead><tbody>
+{% for r in rows %}<tr><td>V{{r.version}} · {{r.line}}</td><td>{{r.image_ref}}<small>{{r.label_ref or '—'}}</small></td>
+<td><code>{{r.group_id[:10]}}</code></td><td>{{parts[r.part]}}</td>
+<td><mark data-status="{{'异常' if r.part=='hold' or r.risk else '待检查' if r.near or not r.pixel else '已完成'}}">{{r.reason}}</mark>{% if r.near %}<small>近似候选</small>{% endif %}</td></tr>{% endfor %}
+</tbody></table></section>{% endif %}
