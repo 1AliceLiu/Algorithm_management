@@ -1,3 +1,4 @@
+import asyncio
 import json
 import hashlib
 import hmac
@@ -23,7 +24,8 @@ from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from psycopg.rows import dict_row
 from starlette.middleware.trustedhost import TrustedHostMiddleware
-from . import compare, datasets, history, models
+from . import compare, datasets, history, models, quality
+from .batch_view import batch_row
 
 templates = Jinja2Templates(directory=Path(__file__).parent)
 catalog = Path("/catalog/projects.json")
@@ -50,6 +52,7 @@ def hk_time(value, date_only=False):
 
 
 templates.env.filters["hk_time"] = hk_time
+templates.env.filters["batch_row"] = batch_row
 
 
 def auth(user: HTTPBasicCredentials = Depends(HTTPBasic())):
@@ -75,7 +78,15 @@ async def startup(app):
         history.setup(db)
         models.setup(db)
         datasets.setup(db)
-    yield
+        quality.setup(db)
+    app.state.quality_loop = asyncio.get_running_loop()
+    app.state.quality_wake = asyncio.Event()
+    dispatcher = asyncio.create_task(quality.dispatch(connect, app.state.quality_wake))
+    try:
+        yield
+    finally:
+        dispatcher.cancel()
+        await asyncio.gather(dispatcher, return_exceptions=True)
 
 
 app = FastAPI(lifespan=startup, dependencies=[Depends(auth)], openapi_url=None)
@@ -489,6 +500,7 @@ def checkpoint_proof(run, role, digest):
 
 
 datasets.register(app, connect, render, check_token, preview_key)
+quality.register(app, connect, render, check_token)
 
 
 @app.post("/projects/{key}/models/check")

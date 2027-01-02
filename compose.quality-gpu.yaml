@@ -1,0 +1,19 @@
+services:
+  dataset-worker:
+    environment:
+      QUALITY_GPU_UUID: ${QUALITY_GPU_UUID:?}
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+    volumes:
+      - type: bind
+        source: ./runtime/quality-gpu.so
+        target: /app/quality-gpu.so
+        read_only: true
+        bind:
+          create_host_path: false
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["${QUALITY_GPU_UUID:?}"]
+              capabilities: [gpu]

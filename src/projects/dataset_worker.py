@@ -1,7 +1,8 @@
-"""Read-only P1.1 scanner. Only the web container can reach this service."""
+"""Read-only dataset scanner. Only the web container can reach this service."""
 import csv
 import hashlib
 import io
+import json
 import os
 import stat
 from collections import Counter
@@ -9,8 +10,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Literal
 
-from fastapi import FastAPI, HTTPException
-from PIL import Image
+from fastapi import Body, FastAPI, HTTPException
+from fastapi.responses import StreamingResponse
+from PIL import Image, __version__ as pillow_version
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, TypeAdapter
 
 ROOT = Path("/sources")
@@ -41,12 +43,37 @@ class Grant(BaseModel):
     transforms: dict[str, Text] = {}
 
 
-def read(ref, limit):
+class Directory(BaseModel):
+    """Only the offline catalog is accessible. No path here grants access to raw files."""
+    model_config = ConfigDict(extra="forbid")
+    project_id: int
+    project_code: Code
+    revision: int
+    dataset: Code
+    source_id: Code
+    host: Literal["ESGAIserver"]
+    users: list[Literal["admin"]]
+    purposes: list[Literal["目录盘点"]]
+    history_checked: Literal[False]
+    snapshot: Code
+    indexed_at: AwareDatetime
+    folder: Text
+    task: Literal["detect", "classify", "inventory"]
+    classes: list[Text]
+    count: int = Field(gt=0)
+    links: int
+    annotations: dict[str, int]
+    splits: dict[str, int]
+    docs: list[dict]
+    manifests: dict[Code, SHA] = Field(min_length=1)
+
+
+def read(ref, limit, root=None):
     # Anchor every component to the already opened directory, including the source.
     parts = ref.split("/")
     if any(not part or part.startswith(".") or "\\" in part or ":" in part for part in parts):
         raise ValueError("非法路径")
-    fd = os.open(ROOT, os.O_DIRECTORY | os.O_NOFOLLOW)
+    fd = os.open(root or ROOT, os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         for part in parts:
             child = os.open(part, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
@@ -57,6 +84,9 @@ def read(ref, limit):
             raise ValueError("非独立普通文件")
         with os.fdopen(fd, "rb", closefd=False) as f:
             data = f.read(limit + 1)
+        after = os.fstat(fd)
+        if (info.st_size, info.st_ctime_ns) != (after.st_size, after.st_ctime_ns):
+            raise ValueError("读取中发生变化")
         if len(data) > limit:
             raise HTTPException(413, "文件或批次超限")
         return data
@@ -66,14 +96,16 @@ def read(ref, limit):
 
 @api.get("/sources")
 def sources(project_id: int, revision: int):
-    try:
-        grants = TypeAdapter(list[Grant]).validate_json(read("sources.json", 1024 * 1024))
-    except FileNotFoundError:
-        return []
-    except (OSError, ValueError):
-        raise HTTPException(503, "授权配置不可用")
+    grants = []
+    for filename, schema in (("sources.json", Grant), ("directories.json", Directory)):
+        try:
+            grants.extend(TypeAdapter(list[schema]).validate_json(read(filename, 1024 * 1024)))
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):
+            raise HTTPException(503, "授权配置不可用")
     active = [g for g in grants if g.project_id == project_id and 0 < g.revision <= revision
-              and "admin" in g.users and g.expires > datetime.now(timezone.utc)]
+              and "admin" in g.users and (isinstance(g, Directory) or g.expires > datetime.now(timezone.utc))]
     if len({g.source_id for g in active}) != len(active):
         raise HTTPException(503, "来源代号冲突")
     return [g.model_dump(mode="json") for g in active]
@@ -130,12 +162,59 @@ def check_metadata(r, start, end, parents, counts):
         parent = parents[parent]
 
 
+def directory_parts(grant, offset, limit):
+    """Validate the complete snapshot even when returning only a preview window."""
+    root = f"{grant['snapshot']}/{grant['project_id']}/{grant['source_id']}/"
+    total = 0
+    seen = set()
+    for part, expected in sorted(grant["manifests"].items()):
+        try:
+            data = read(root + part + ".csv", 512 * 1024)
+            if sha(data) != expected:
+                raise HTTPException(409, "来源清单摘要不符")
+            rows = manifest(data)
+        except (OSError, ValueError, csv.Error):
+            raise HTTPException(422, "来源清单不可读或格式错误")
+        for i, row in enumerate(rows, total + 1):
+            key = row["source_key"]
+            if row["issues"] or not key or key in seen or i > grant["count"]:
+                raise HTTPException(422, f"目录索引第 {i} 行无效或重复")
+            seen.add(key)
+            row.update(origin=part, origin_line=row["line"], line=i, outcome="隔离", quarantine="目录索引 · 待核实")
+        start = total
+        total += len(rows)
+        if limit:
+            rows = rows[max(0, offset - start):max(0, offset + limit - start)]
+        yield dict(part=part, sha256=expected, processed=total, rows=rows)
+    if total != grant["count"]:
+        raise HTTPException(409, "目录总行数与索引不符")
+
+
+@api.get("/directory")
+def directory(project_id: int, revision: int, dataset: str, source_id: str, purpose: str,
+              offset: int = 0, limit: int = 0):
+    grant = next((g for g in sources(project_id, revision) if "snapshot" in g
+                  and g["source_id"] == source_id and g["dataset"] == dataset), None)
+    if not grant or purpose not in grant["purposes"]:
+        raise HTTPException(403, "目录来源未授权")
+
+    def stream():
+        try:
+            for chunk in directory_parts(grant, offset, limit):
+                yield json.dumps(chunk, ensure_ascii=False) + "\n"
+            yield json.dumps({"complete": grant["count"]}) + "\n"
+        except HTTPException as exc:
+            yield json.dumps({"error": exc.detail, "status": exc.status_code}) + "\n"
+
+    return StreamingResponse(stream(), media_type="application/x-ndjson")
+
+
 @api.get("/scan")
 def scan(project_id: int, revision: int, dataset: str, source_id: str, manifest_id: str,
          purpose: str, start: AwareDatetime, end: AwareDatetime):
     grant = next((g for g in sources(project_id, revision)
                   if g["source_id"] == source_id and g["dataset"] == dataset), None)
-    if not grant or manifest_id not in grant["manifests"] or purpose not in grant["purposes"]:
+    if not grant or "snapshot" in grant or manifest_id not in grant["manifests"] or purpose not in grant["purposes"]:
         raise HTTPException(403, "来源、清单或用途未授权")
     root = f"{project_id}/{source_id}/"
     try:
@@ -210,3 +289,48 @@ def scan(project_id: int, revision: int, dataset: str, source_id: str, manifest_
                 break
             parent = parents[parent]
     return dict(grant=grant, manifest_sha256=sha(data), rows=rows)
+
+
+@api.get("/quality")
+@api.post("/quality")
+def quality(project_id: int, revision: int, dataset: str, source_id: str, purpose: str,
+            grant_hash: str, manifest_id: str, checksum: str, classes: int,
+            mode: Literal["cpu","auto","gpu"]="auto", cache: dict = Body(default_factory=dict)):
+    from quality_scan import inspect_rows
+
+    grant = next((g for g in sources(project_id, revision)
+                  if g["source_id"] == source_id and g["dataset"] == dataset), None)
+    if not grant or purpose not in grant["purposes"] or sha(json.dumps(grant, sort_keys=True).encode()) != grant_hash:
+        raise HTTPException(403, "质检来源授权已变化")
+    raw = None
+    if "snapshot" in grant:
+        if manifest_id != "all" or sha(json.dumps(grant["manifests"], sort_keys=True).encode()) != checksum:
+            raise HTTPException(409, "批次清单已变化")
+        path = Path("/quality") / str(project_id) / source_id / grant_hash
+        if path.is_dir() and os.statvfs(path).f_flag & os.ST_RDONLY:
+            raw = path
+        chunks = directory_parts(grant, 0, 0)
+    else:
+        if manifest_id not in grant["manifests"] or grant["manifests"][manifest_id] not in (None, checksum):
+            raise HTTPException(403, "清单未授权")
+        prefix = f"{project_id}/{source_id}/"
+        data = read(prefix + manifest_id + ".csv", 512 * 1024)
+        if sha(data) != checksum:
+            raise HTTPException(409, "批次清单已变化")
+        chunks = [{"rows": manifest(data)}]
+        if grant["history_checked"]:
+            raw = ROOT
+
+    prior = cache.get("rows", {}) if raw else {}
+    if cache.get("pillow") != pillow_version:
+        for item in prior.values():
+            item.pop("image", None)
+
+    def stream():
+        try:
+            for result in inspect_rows(chunks, grant, raw, classes, read, prior, mode):
+                yield json.dumps(result, ensure_ascii=False) + "\n"
+        except (HTTPException, OSError, ValueError):
+            yield json.dumps({"error": "清单、文件或处理预算异常"}) + "\n"
+
+    return StreamingResponse(stream(), media_type="application/x-ndjson")

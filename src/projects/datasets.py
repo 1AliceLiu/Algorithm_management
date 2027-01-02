@@ -4,19 +4,23 @@ import hmac
 import json
 import time
 from collections import Counter
+from contextlib import contextmanager
+from http.client import HTTPException as ProtocolError
 from typing import Annotated, Literal
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import urlopen
 
 from fastapi import Form, HTTPException, Request
-from fastapi.responses import RedirectResponse
+from fastapi.responses import RedirectResponse, StreamingResponse
 from psycopg.types.json import Jsonb
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
 from .models import project
 
 URL = "/projects/{key}/datasets"
+PAGE_SIZE = 100
+DIRECTORY = "inventory-v2"
 Code = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")]
 Text = Annotated[str, Field(min_length=1, max_length=160, pattern=r"^[^\x00-\x1f]+$")]
 
@@ -81,12 +85,16 @@ class Registration(Identity):
 class Batch(Identity):
     source_id: Code
     manifest_id: Code
-    external_id: Code
+    external_id: Code | None = None
     purpose: Text
     sampling: Text
     spec: Code
     start: AwareDatetime
     end: AwareDatetime
+
+
+class Preview(Batch):
+    page: int = Field(default=1, ge=1)
 
 
 class Confirmation(Batch):
@@ -96,17 +104,52 @@ class Confirmation(Batch):
     confirm_change: str = ""
 
 
-def worker(action, p, **params):
+@contextmanager
+def worker_response(action, p, *, body=None, **params):
     query = urlencode(dict(project_id=p["id"], revision=p["revision"], **params))
     try:
-        with urlopen(f"http://dataset-worker:8000/{action}?{query}", timeout=45) as response:
-            return json.load(response)
+        target = f"http://dataset-worker:8000/{action}?{query}"
+        if body is not None:
+            from urllib.request import Request as WorkerRequest
+            target = WorkerRequest(target, data=json.dumps(body, separators=(",", ":")).encode(),
+                                   headers={"Content-Type": "application/json"})
+        with urlopen(target, timeout=45) as response:
+            yield response
     except HTTPError as e:
         if e.code in (403, 409, 413, 422):
             raise HTTPException(e.code, json.load(e)["detail"])
         raise HTTPException(503, "采集端不可用")
-    except (OSError, ValueError):
+    except (OSError, ValueError, ProtocolError):
         raise HTTPException(503, "采集端不可用")
+
+
+def worker(action, p, **params):
+    with worker_response(action, p, **params) as response:
+        return json.load(response)
+
+
+def directory_rows(p, grant, page=0):
+    expected = sorted(grant["manifests"].items())
+    count = processed = 0
+    with worker_response("directory", p, dataset=grant["dataset"], source_id=grant["source_id"],
+                         purpose="目录盘点", offset=max(0, page-1)*PAGE_SIZE,
+                         limit=PAGE_SIZE if page else 0) as stream:
+        for line in stream:
+            part = json.loads(line)
+            if "error" in part:
+                raise HTTPException(part["status"], part["error"])
+            if "complete" in part:
+                if count == len(expected) and processed == part["complete"] == grant["count"]:
+                    return
+                break
+            if count >= len(expected) or (part["part"], part["sha256"]) != expected[count]:
+                raise HTTPException(409, "目录清单已变化，请重新预览")
+            count += 1
+            if not page and processed + len(part["rows"]) != part["processed"]:
+                break
+            processed = part["processed"]
+            yield part["rows"]
+    raise HTTPException(503, "目录传输不完整，请重试")
 
 
 def digest(obj):
@@ -127,11 +170,14 @@ def dataset(db, key, did):
     return item
 
 
-def bindings(db, p, ds):
+def bindings(db, p, ds, permissions=None):
     rows = db.execute("SELECT source_id,permission FROM dataset_sources WHERE project_id=%s AND dataset_id=%s",
                       (p["id"], ds["id"]))
     bound = {r["source_id"]: r["permission"] for r in rows}
-    grants = {g["source_id"]: g for g in worker("sources", p) if g["dataset"] == ds["code"]
+    if permissions is None:
+        permissions = worker("sources", p)
+    grants = {g["source_id"]: g for g in permissions if g["dataset"] == ds["code"]
+              and g.get("project_code", p["code"]) == p["code"]
               and (g["revision"] == p["revision"] or bound.get(g["source_id"]) == g)}
     active = {s: g for s, g in grants.items() if bound.get(s) == g}
     return bound, grants, active
@@ -140,14 +186,25 @@ def bindings(db, p, ds):
 def visible(batch, active):
     g = active.get(batch["source_id"])
     m = batch["metadata"]
+    if g and "snapshot" in g and m["spec"] == DIRECTORY:
+        return (m["purpose"] in g["purposes"] and batch["manifest_sha256"] == digest(g["manifests"])
+                and batch["counts"].get("隔离") == g["count"])
     return (g and m["purpose"] in g["purposes"] and m["manifest_id"] in g["manifests"]
             and g["manifests"][m["manifest_id"]] in (None, batch["manifest_sha256"])
             and (g["history_checked"] or batch["counts"].get("隔离")))
 
 
-def batch_rows(db, key, bid):
+def batch_rows(db, key, bid, page=None):
     return [r["payload"] for r in db.execute(
-        "SELECT payload FROM data_batch_rows WHERE project_id=%s AND batch_id=%s ORDER BY line", (key, bid))]
+        """SELECT payload FROM data_batch_rows WHERE project_id=%s AND batch_id=%s
+           ORDER BY line LIMIT %s OFFSET %s""", (key, bid, PAGE_SIZE if page else None, ((page or 1) - 1) * PAGE_SIZE))]
+
+
+def pages(total, page):
+    last = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
+    if not 1 <= page <= last:
+        raise HTTPException(404, "页码无效")
+    return dict(total=total, page=page, last=last)
 
 
 def classify(db, key, source, rows, spec):
@@ -170,12 +227,17 @@ def classify(db, key, source, rows, spec):
         r["content"] = content
 
 
-def save(db, key, did, meta, scan, fingerprint, revision, counts):
+def insert_batch(db, key, did, meta, scan, fingerprint, revision, counts):
     source = meta["source_id"]
-    bid = db.execute("""INSERT INTO data_batches(project_id,dataset_id,source_id,external_id,revision,
+    return db.execute("""INSERT INTO data_batches(project_id,dataset_id,source_id,external_id,revision,
         metadata,permission,manifest_sha256,digest,counts,actor) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'admin')
         RETURNING id""", (key, did, source, meta["external_id"], revision, Jsonb(meta), Jsonb(scan["grant"]),
                           scan["manifest_sha256"], fingerprint, Jsonb(counts))).fetchone()["id"]
+
+
+def save(db, key, did, meta, scan, fingerprint, revision, counts):
+    source = meta["source_id"]
+    bid = insert_batch(db, key, did, meta, scan, fingerprint, revision, counts)
     for r in scan["rows"]:
         identity = (key, source, r["source_key"])
         content = r.pop("content", None)
@@ -198,14 +260,40 @@ def register(app, connect, render, check_token, secret):
     def overview(request: Request, key: int, dataset_id: int = 0):
         with connect() as db:
             p = project(db, key)
-            items = db.execute("SELECT * FROM datasets WHERE project_id=%s ORDER BY id", (key,)).fetchall()
-            ds = dataset(db, key, dataset_id) if dataset_id else next(iter(items), None)
-            bound, available, active = bindings(db, p, ds) if ds else ({}, {}, {})
-            batches = db.execute("""SELECT id,external_id,revision,source_id,metadata,counts,created_at,manifest_sha256
-                FROM data_batches WHERE project_id=%s AND dataset_id=%s ORDER BY id DESC""",
-                (key, ds["id"] if ds else None)).fetchall()
-        return render(request, "datasets", p=p, items=items, ds=ds, available=available, bound=bound,
-                      active=active, batches=[b for b in batches if visible(b, active)], digest=digest)
+            items = db.execute("SELECT * FROM datasets WHERE project_id=%s ORDER BY task='inventory', id", (key,)).fetchall()
+            selected = next((x for x in items if not dataset_id or x["id"] == dataset_id), None)
+            if dataset_id and not selected:
+                raise HTTPException(404, "数据集不存在")
+            permissions = worker("sources", p) if items else []
+            bound, available, active, owners = {}, {}, {}, {}
+            manual = []
+            for ds in items:
+                saved, grants, linked = bindings(db, p, ds, permissions)
+                if not any("snapshot" in g for g in (*saved.values(), *grants.values())):
+                    manual.append(ds)
+                bound.update(saved)
+                available.update(grants)
+                active.update(linked)
+                owners.update({s: ds for s in grants})
+            available = dict(sorted(available.items(), key=lambda pair: pair[1].get("folder", pair[0]).casefold()))
+            batches = db.execute("""SELECT id,dataset_id,external_id,revision,source_id,metadata,counts,created_at,manifest_sha256
+                FROM data_batches WHERE project_id=%s ORDER BY id DESC""", (key,)).fetchall()
+            drafts = db.execute("""SELECT d.*,array_agg(m.batch_id) AS ids,job.id AS job_id,job.state
+                FROM dataset_drafts d JOIN draft_batches m ON m.project_id=d.project_id AND m.draft_id=d.id
+                LEFT JOIN LATERAL (SELECT id,state FROM dataset_jobs j
+                    WHERE j.project_id=d.project_id AND j.draft_id=d.id AND j.revision=d.revision
+                    ORDER BY j.id DESC LIMIT 1) job ON true
+                WHERE d.project_id=%s GROUP BY d.project_id,d.id,job.id,job.state ORDER BY d.id DESC""", (key,)).fetchall()
+        batches = [b for b in batches if visible(b, active) and owners[b["source_id"]]["id"] == b["dataset_id"]]
+        visible_ids = {b["id"] for b in batches}
+        visible_drafts = [d for d in drafts if visible_ids.issuperset(d["ids"])]
+        drafts = [d for d in visible_drafts if not d["cancelled_at"]]
+        cancelled = [d for d in visible_drafts if d["cancelled_at"]]
+        imported = {b["source_id"]: b for b in reversed(batches) if b["metadata"]["spec"] == DIRECTORY}
+        docs = {doc["sha256"]: doc for g in available.values() for doc in g.get("docs", [])}
+        return render(request, "datasets", p=p, ds=selected, items=items, manual=manual, owners=owners, available=available,
+                      bound=bound, docs=docs, active=active, batches=batches, drafts=drafts, cancelled=cancelled,
+                      imported=imported, digest=digest)
 
     @app.post(URL)
     def create(key: int, form: Dataset = Form()):
@@ -241,7 +329,7 @@ def register(app, connect, render, check_token, secret):
         return back(key, did)
 
     @app.get(URL + "/{did}/batches/{bid}")
-    def detail(request: Request, key: int, did: int, bid: int):
+    def detail(request: Request, key: int, did: int, bid: int, page: int = 1):
         with connect() as db:
             p = project(db, key)
             ds = dataset(db, key, did)
@@ -252,11 +340,12 @@ def register(app, connect, render, check_token, secret):
             _, _, active = bindings(db, p, ds)
             if not visible(batch, active):
                 raise HTTPException(403, "来源未授权")
-            rows = batch_rows(db, key, bid)
-        return render(request, "datasets", p=p, ds=ds, batch=batch, rows=rows)
+            paging = pages(sum(batch["counts"].values()) - batch["counts"]["问题"], page)
+            rows = batch_rows(db, key, bid, page)
+        return render(request, "datasets", p=p, ds=ds, batch=batch, rows=rows,
+                      source=active[batch["source_id"]], **paging)
 
-    def process(request, key, did, form, confirm):
-        check_token(form.token)
+    def steps(request, key, did, form, confirm, page):
         if form.start > form.end:
             raise HTTPException(422, "起止时间无效")
         meta = form.model_dump(mode="json", include=set(Batch.model_fields) - {"token", "revision"})
@@ -267,9 +356,25 @@ def register(app, connect, render, check_token, secret):
             _, _, active = bindings(db, p, ds)
         if source not in active:
             raise HTTPException(403, "来源未登记或授权已变化")
-        scan = worker("scan", p, dataset=ds["code"], **{k: meta[k] for k in
-                      ("source_id", "manifest_id", "purpose", "start", "end")})
-        fingerprint = digest([key, did, meta, scan["manifest_sha256"], scan["rows"]])
+        grant = active[source]
+        directory = "snapshot" in grant
+        if directory:
+            if (meta["start"] != grant["indexed_at"] or meta["end"] != grant["indexed_at"]
+                    or form.sampling != "目录索引" or form.spec != DIRECTORY or form.manifest_id != "all"
+                    or form.purpose != "目录盘点" or form.purpose not in grant["purposes"]
+                    or form.external_id != source):
+                raise HTTPException(409, "目录索引参数已变化，请刷新")
+            paging = pages(grant["count"], page)
+            scan = dict(grant=grant, manifest_sha256=digest(grant["manifests"]))
+            fingerprint = digest([key, did, source, DIRECTORY, grant["count"], scan["manifest_sha256"]])
+            if not confirm:
+                rows = [row for chunk in directory_rows(p, grant, page) for row in chunk]
+        else:
+            if not form.external_id or form.spec == DIRECTORY:
+                raise HTTPException(422, "批次号或标注规范无效")
+            scan = worker("scan", p, dataset=ds["code"], **{k: meta[k] for k in
+                          ("source_id", "manifest_id", "purpose", "start", "end")})
+            fingerprint = digest([key, did, meta, scan["manifest_sha256"], scan["rows"]])
         with connect() as db:
             p = checked(db, key, form)
             _, _, current = bindings(db, p, ds)
@@ -289,7 +394,9 @@ def register(app, connect, render, check_token, secret):
                     raise HTTPException(409, "预览已失效，请重新预览")
                 if replay:
                     return back(key, did, latest["id"])
-            if replay:
+            if directory:
+                counts = {"隔离": grant["count"], "问题": grant["count"]}
+            elif replay:
                 rows = batch_rows(db, key, latest["id"])
                 for r in rows:
                     if r.get("sample_revision"):
@@ -298,16 +405,29 @@ def register(app, connect, render, check_token, secret):
             else:
                 rows = scan["rows"]
                 classify(db, key, source, rows, form.spec)
-            counts = dict(Counter(r["outcome"] for r in rows))
-            counts["问题"] = sum(len(r["issues"]) + int("quarantine" in r) for r in rows)
+            if not directory:
+                counts = dict(Counter(r["outcome"] for r in rows))
+                counts["问题"] = sum(len(r["issues"]) + int("quarantine" in r) for r in rows)
+                paging = pages(len(rows), page)
             revision = latest["revision"] + int(not replay) if latest else 1
             changed = bool(not replay and (latest or counts.get("变更")))
             if confirm:
                 if changed and form.confirm_change != "yes":
                     raise HTTPException(409, "请确认变更")
+                if directory:
+                    bid = insert_batch(db, key, did, meta, scan, fingerprint, revision, counts)
+                    with db.cursor().copy("""COPY data_batch_rows
+                            (project_id,batch_id,line,source_id,source_key,outcome,payload) FROM STDIN""") as copy:
+                        for chunk in directory_rows(p, grant):
+                            for r in chunk:
+                                copy.write_row((key, bid, r["line"], source, r["source_key"], "隔离", Jsonb(r)))
+                            yield chunk[-1]["line"]
+                    if bindings(db, p, ds)[2].get(source) != grant:
+                        raise HTTPException(409, "授权已变化")
+                    return back(key, did, bid)
                 return back(key, did, save(db, key, did, meta, scan, fingerprint, revision, counts))
             delta = []
-            if latest and not replay and visible(latest, current):
+            if not directory and latest and not replay and visible(latest, current):
                 delta = [k for k in meta if latest["metadata"].get(k) != meta[k]]
                 if latest["manifest_sha256"] != scan["manifest_sha256"]:
                     delta.append("清单")
@@ -319,13 +439,38 @@ def register(app, connect, render, check_token, secret):
                     prior = old.get(r["source_key"], {})
                     r["changes"] = [k for k in r if k not in ("outcome", "sample_revision", "content", "changes")
                                     and prior.get(k) != r[k]]
+        if not directory:
+            rows = rows[(page-1)*PAGE_SIZE:page*PAGE_SIZE]
         batch = dict(metadata=meta, revision=revision, counts=counts, manifest_sha256=scan["manifest_sha256"])
-        return render(request, "datasets", p=p, ds=ds, batch=batch, rows=rows, delta=delta, preview=True,
-                      expires=expires, head=head, signature=signature, changed=changed, replay=replay)
+        return render(request, "datasets", p=p, ds=ds, source=grant, batch=batch, rows=rows, delta=delta, preview=True,
+                      expires=expires, head=head, signature=signature, changed=changed, replay=replay, **paging)
+
+    def process(request, key, did, form, confirm, page=1):
+        check_token(form.token)
+        operation = steps(request, key, did, form, confirm, page)
+        # The generator returns the final response only after the transaction exits.
+        def events():
+            try:
+                while True:
+                    yield json.dumps({"processed": next(operation)}) + "\n"
+            except StopIteration as done:
+                yield json.dumps({"location": done.value.headers["location"]}) + "\n"
+            except HTTPException as exc:
+                yield json.dumps({"error": exc.detail}) + "\n"
+            finally:
+                operation.close()
+
+        if confirm and form.spec == DIRECTORY and request.headers.get("accept") == "application/x-ndjson":
+            return StreamingResponse(events(), media_type="application/x-ndjson")
+        try:
+            while True:
+                next(operation)
+        except StopIteration as done:
+            return done.value
 
     @app.post(URL + "/{did}/batches/preview")
-    def preview(request: Request, key: int, did: int, form: Batch = Form()):
-        return process(request, key, did, form, False)
+    def preview(request: Request, key: int, did: int, form: Preview = Form(), page: int | None = None):
+        return process(request, key, did, form, False, form.page if page is None else page)
 
     @app.post(URL + "/{did}/batches/confirm")
     def confirm(request: Request, key: int, did: int, form: Confirmation = Form()):

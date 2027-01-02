@@ -51,3 +51,33 @@ with tempfile.TemporaryDirectory() as tmp:
     scan(403, expires="2000-01-01T00:00:00Z")
     scan(422)
     print("PASS paths, links, decode, hashes, duplicates, parent graph, isolation, expired and malformed input")
+
+    folder = w.ROOT / "snapshot/1/S1"
+    folder.mkdir(parents=True)
+    parts = {}
+    for code, keys in (("part-0001", ["a", "b"]), ("part-0002", ["c"])):
+        data = (",".join(w.COLUMNS) + "\n" + "".join(
+            f"{key},images/{key}.jpg,labels/{key}.txt,,,,,,,,,\n" for key in keys)).encode()
+        (folder / (code + ".csv")).write_bytes(data)
+        parts[code] = w.sha(data)
+    directory = dict(snapshot="snapshot", project_id=1, source_id="S1", count=3, manifests=parts)
+    rows = [r for group in w.directory_parts(directory, 0, 0) for r in group["rows"]]
+    assert [r["line"] for r in rows] == [1, 2, 3]
+    assert rows[-1]["origin_line"] == 2 and rows[-1]["origin"] == "part-0002"
+    assert all(r["outcome"] == "隔离" for r in rows)
+    assert [r for group in w.directory_parts(directory, 1, 2) for r in group["rows"]] == rows[1:]
+    for bad, status in ((dict(directory, count=4), 409), (dict(directory, count=2), 422)):
+        try:
+            list(w.directory_parts(bad, 0, 1))
+        except HTTPException as e:
+            assert e.status_code == status
+        else:
+            raise AssertionError("inconsistent source count accepted")
+    (folder / "part-0002.csv").write_bytes(b"changed")
+    try:
+        list(w.directory_parts(directory, 0, 1))
+    except HTTPException as e:
+        assert e.status_code == 409
+    else:
+        raise AssertionError("corrupt part outside preview window accepted")
+    print("PASS full validation, global and physical line numbers, paging, corrupt tail and count mismatch")

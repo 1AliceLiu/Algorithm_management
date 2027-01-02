@@ -20,8 +20,10 @@ services:
     networks: [datasets]
     read_only: true
     cap_drop: [ALL]
-    mem_limit: 512m
-    cpus: 1
+    mem_limit: 3g
+    cpus: 8
+    environment:
+      QUALITY_THREADS: "8"
     restart: unless-stopped
   web:
     networks: [default, datasets]

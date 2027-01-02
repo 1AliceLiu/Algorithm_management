@@ -2,4 +2,5 @@ docs/
 .env
 runtime/
 dataset_sources/
+compose.override.yaml
 __pycache__/

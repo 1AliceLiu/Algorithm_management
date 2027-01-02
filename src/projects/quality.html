@@ -1,0 +1,51 @@
+{% set root='/projects/' ~ p.id ~ '/datasets' %}
+{% set url=root ~ '/' ~ ds.id ~ '/drafts/' ~ d.id %}
+{% set summary=job.summary if job else none %}
+<div class="bar"><h1>{{p.name}} · 质量检查</h1><a class="push" href="{{root}}#quality">返回数据版本</a></div>
+{% set status=job.state if job else '待检查' %}
+<section><div class="bar"><h2>{{d.name}} · R{{d.revision}}</h2>
+{% if d.cancelled_at %}<mark data-status="已取消">草稿已取消</mark>{% endif %}
+{% if job or not d.cancelled_at %}<mark data-status="{{status}}">{{status}}</mark>{% endif %}
+{% if report %}<a href="{{url}}" class="push">当前草稿</a>
+{% elif p.status!='已归档' and not d.cancelled_at %}
+<form method="post" class="bar push" action="{{url}}/{{'cancel' if busy else 'check'}}" data-draft>
+<input type="hidden" name="token" value="{{token}}"><input type="hidden" name="revision" value="{{p.revision}}">
+<input type="hidden" name="version" value="{{d.revision}}">
+{% if busy %}<input type="hidden" name="job_id" value="{{job.id}}"><button>取消检查</button>
+{% else %}<input type="hidden" name="previous" value="{{last.id if last else 0}}">
+<select name="mode" aria-label="计算模式"><option value="auto">自动</option><option value="cpu">仅 CPU</option><option value="gpu">GPU 优先</option></select>
+<select name="full_scan" aria-label="检查方式"><option value="false">增量检查</option><option value="true">全量检查</option></select>
+<button>{{'重新检查' if job else '开始质量检查'}}</button>{% endif %}
+</form>{% endif %}</div>
+{% if busy %}<p role="status"><progress value="{{job.processed}}" max="{{job.total}}"></progress>　{{job.processed}} / {{job.total}}</p>{% endif %}
+{% if job.error %}<p role="alert">{{job.error}}</p>{% endif %}
+<div style="overflow:auto"><table><thead><tr><th>批次</th><th>来源</th><th>行数</th><th>用途</th>{% if summary %}<th>类别核验</th>{% endif %}</tr></thead>
+{% for b in batches if not report or (b.id|string) in (summary.details if summary else {}) %}
+<tr><td><a href="{{root}}/{{ds.id}}/batches/{{b.id}}">{{b.id}} · R{{b.revision}}</a></td><td>{{b.permission.folder or b.source_id}}</td><td>{{b.total}}</td><td>{{b.metadata.purpose}}</td>
+{% if summary %}<td>{{summary.details[b.id|string].mapping}}<small>{{'文件质检' if summary.details[b.id|string].full else '仅索引'}}</small></td>{% endif %}</tr>{% endfor %}</table></div>
+{% if job %}<p>任务 {{job.id}} · 草稿 R{{job.revision}} · {{job.created_at|hk_time}}</p>
+<small>类别版本 {{job.class_version}}　{{job.rules}}</small>{% if job.rules.startswith('yolo-v1 ') %}<mark>旧版边界统计 · 已停用</mark>{% endif %}{% endif %}</section>
+{% if summary %}
+<section><div class="bar"><h2>检查报告</h2><mark>{{'仅索引' if not summary.full else ('部分文件质检' if summary.full<job.total else '文件质检')}}</mark></div>
+{% if summary.scan_seconds is defined %}
+<div style="overflow:auto"><table id="quality-speed"><thead><tr><th>检查方式</th><th>计算模式</th><th>复用图片特征</th><th>复用标注</th><th>GPU 缩放</th><th>任务耗时</th></tr></thead>
+<tbody><tr><td>{{'全量' if job.full_scan else '增量'}}</td><td>{{{'auto':'自动','cpu':'仅 CPU','gpu':'GPU 优先'}[job.mode]}}</td>
+<td>{{summary.image_hits}}</td><td>{{summary.label_hits}}</td><td>{{summary.gpu}}{% if summary.deferred %}<small>CPU 回退 {{summary.deferred}}</small>{% endif %}</td>
+<td>{{(job.heartbeat-job.created_at).total_seconds()|round(2)}} 秒</td></tr></tbody></table></div>
+{% endif %}
+<div style="overflow:auto"><table><tr><th>来源行</th><th>文件检查</th><th>仅索引</th><th>问题行</th><th>孤立标注</th></tr>
+<tr><td>{{job.total}}</td><td>{{summary.full}}</td><td>{{job.total-summary.full}}</td><td>{{summary.affected}}</td><td>{{summary.orphans if summary.details.values()|selectattr('orphan_check')|list else '未检查'}}</td></tr></table></div>
+{% for bid,detail in summary.details.items() if detail.orphans %}<details><summary>批次 {{bid}} · 孤立标注 {{detail.orphans|length}}</summary>{% for path in detail.orphans[:100] %}<code>{{path}}</code><br>{% endfor %}</details>{% endfor %}
+</section>
+<section id="issues"><div class="bar"><h2>问题明细</h2>
+<a href="?report={{report}}#issues" {% if not kind %}aria-current="page"{% endif %}>全部 {{summary.affected}}</a>
+{% for k,n in summary.kinds.items() %}<a href="?report={{report}}&kind={{k|urlencode}}#issues" {% if k==kind %}aria-current="page"{% endif %}>{{k}} {{n}}</a>{% endfor %}</div>
+{% if findings %}<div style="overflow:auto"><table><thead><tr><th>批次 / 行</th><th>图片 / 标注</th><th>问题</th><th>关联批次 / 行</th></tr></thead><tbody>
+{% for row in findings %}<tr><td>{{row.batch_id}} / {{row.line}}</td><td>{{row.image or '—'}}<small>{{row.label or '—'}}</small></td>
+<td>{% for name,lines in row.issues.items() %}<div>{{name}}{% if lines and name in ('检测框越界','边界微量越界','检测框格式错误','类别无效','重复框') %} · 行 {{lines|join('、')}}{% endif %}</div>{% endfor %}</td>
+<td>{% for name,lines in row.issues.items() if name in ('完全重复','同图标注冲突','近似帧','标注多重引用') %}<div>{{name}} {{lines|join(' / ')}}{% if name=='近似帧' %} · 距离 {{row.distance}}{% endif %}</div>{% else %}—{% endfor %}</td></tr>{% endfor %}
+</tbody></table></div>{% endif %}
+{% if last_page>1 %}<form class="bar" action="#issues"><input type="hidden" name="report" value="{{report}}"><input type="hidden" name="kind" value="{{kind}}">
+<label>第 <input type="number" min="1" max="{{last_page}}" name="page" value="{{page}}" aria-label="页码"> / {{last_page}} 页</label><button>跳转</button></form>{% endif %}
+</section>{% endif %}
+{% if jobs and (jobs|length>1 or not job) %}<section><h2>检查历史</h2>{% for j in jobs %}<p><a href="?report={{j.id}}">任务 {{j.id}} · R{{j.revision}} · {{j.created_at|hk_time}}</a> <mark data-status="{{j.state}}">{{j.state}}</mark></p>{% endfor %}</section>{% endif %}

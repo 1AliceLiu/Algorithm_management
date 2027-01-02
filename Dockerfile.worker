@@ -1,6 +1,6 @@
 FROM python:3.12-slim
 WORKDIR /app
 RUN pip install --no-cache-dir fastapi==0.115.12 uvicorn==0.34.3 Pillow==13.0.0
-COPY src/projects/dataset_worker.py ./
+COPY src/projects/dataset_worker.py src/projects/quality_scan.py src/projects/quality_accel.py ./
 USER 65534:65534
 CMD ["uvicorn","dataset_worker:api","--host","0.0.0.0","--limit-concurrency","3","--no-access-log","--no-proxy-headers"]
