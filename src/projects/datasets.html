@@ -1,0 +1,81 @@
+{% set root='/projects/' ~ p.id ~ '/datasets' %}
+{% set editable=p.status!='已归档' %}
+{% set outcomes=['新增','复用','变更','隔离','异常','问题'] %}
+{% macro identity() %}
+<input type="hidden" name="token" value="{{token}}"><input type="hidden" name="revision" value="{{p.revision}}">
+{% endmacro %}
+<div class="bar"><h1>{{p.name}} · {{('导入预览' if preview else '批次详情') if batch else '数据版本'}}</h1>
+{% if batch %}<a class="push" href="{{root}}?dataset_id={{ds.id}}">返回数据版本</a>
+{% else %}<a class="push" href="/projects/{{p.id}}">返回项目</a>{% endif %}</div>
+{% if not batch %}
+<section>
+<div class="bar"><h2>数据集</h2>{% for x in items %}<a href="?dataset_id={{x.id}}" {% if x.id==ds.id %}aria-current="page"{% endif %}>{{x.code}}</a>{% endfor %}</div>
+{% if ds %}<table><thead><tr><th>编码</th><th>任务</th><th>负责人</th><th>类别版本</th><th>类别映射</th><th>负样本政策</th></tr></thead>
+<tr><td>{{ds.code}}</td><td>{{ds.task}}</td><td>{{ds.owner}}</td><td>{{ds.class_version}}</td>
+<td>{% for name in ds.classes %}{{loop.index0}} · {{name}}<br>{% endfor %}</td><td>{{ds.negative_policy}}</td></tr></table>{% endif %}
+{% if editable %}<details {{'open' if not ds}}><summary>新建数据集</summary>
+<form class="grid" method="post" action="{{root}}">{{identity()}}
+<label>数据集编码<input name="code" required maxlength="64"></label>
+<label>负责人<input name="owner" required maxlength="160" value="{{p.owner}}"></label>
+<label>任务类型<input value="detect" readonly></label>
+<label>类别版本<input name="class_version" required maxlength="64"></label>
+<label>有序类别（逗号分隔）<input name="classes" required maxlength="4096"></label>
+<label>负样本政策<select name="negative_policy"><option>人工确认</option><option>禁止负样本</option></select></label>
+<div class="wide"><button>创建数据集</button></div></form></details>{% endif %}
+</section>
+{% if ds %}
+<section><div class="bar"><h2>数据源</h2><small>项目 {{p.id}} · 修订 {{p.revision}}</small></div>
+<table><thead><tr><th>来源 / 主机</th><th>清单</th><th>用途</th><th>授权人</th><th>有效期</th><th>状态</th></tr></thead>
+<tbody>{% for s,g in available.items() %}
+<tr><td>{{s}}<small>{{g.host}}</small></td><td>{{g.manifests|join(' · ')}}</td><td>{{g.purposes|join(' · ')}}</td>
+<td>{{g.approved_by}}<details><summary>权限</summary>访问人员 {{g.users|join(' · ')}}<br>保留期限 {{g.retention}}<br>删除责任人 {{g.deletion_owner}}<br>历史测试 {{'已核实' if g.history_checked else '待核实'}}</details></td>
+<td>{{g.expires|hk_time}}</td><td>{% if s in active %}<mark>{{'已登记' if g.history_checked else '隔离'}}</mark>
+{% elif editable %}<form method="post" action="{{root}}/{{ds.id}}/sources">{{identity()}}
+<input type="hidden" name="source_id" value="{{s}}"><input type="hidden" name="approval" value="{{digest(g)}}">
+<button>{{'重新登记' if s in bound else '登记来源'}}</button></form>{% else %}未登记{% endif %}</td></tr>
+{% endfor %}
+{% for s in bound if s not in available %}<tr><td>{{s}}</td><td colspan="5">授权待核实</td></tr>{% endfor %}
+{% if not available and not bound %}<tr><td colspan="6">暂无授权来源</td></tr>{% endif %}</tbody></table>
+{% if editable %}{% for s,g in available.items() if s in active %}
+<details {{'open' if active|length==1}}><summary>导入批次 · {{s}}</summary>
+<form class="grid" method="post" action="{{root}}/{{ds.id}}/batches/preview">{{identity()}}
+<input type="hidden" name="source_id" value="{{s}}">
+<label>清单<select name="manifest_id">{% for m in g.manifests %}<option>{{m}}</option>{% endfor %}</select></label>
+<label>外部批次号<input name="external_id" required maxlength="64"></label>
+<label>用途<select name="purpose">{% for v in g.purposes %}<option>{{v}}</option>{% endfor %}</select></label>
+<label>开始时间（含时区）<input name="start" required placeholder="2027-01-01T00:00:00+08:00"></label>
+<label>结束时间（含时区）<input name="end" required placeholder="2027-01-01T23:59:59+08:00"></label>
+<label>采样规则<input name="sampling" required maxlength="160"></label>
+<label>标注规范版本<input name="spec" required maxlength="64"></label>
+<div class="wide"><button>预览批次</button></div></form></details>
+{% endfor %}{% endif %}</section>
+<section><h2>导入批次</h2><table><thead><tr><th>批次 / 修订</th><th>来源</th><th>清单</th><th>用途</th><th>输入行数</th><th>导入时间</th></tr></thead>
+{% for b in batches %}<tr><td><a class="btn" href="{{root}}/{{ds.id}}/batches/{{b.id}}">{{b.external_id}} · R{{b.revision}}</a></td>
+<td>{{b.source_id}}</td><td>{{b.metadata.manifest_id}}</td><td>{{b.metadata.purpose}}</td><td>{{b.counts.values()|sum - b.counts.问题}}</td><td>{{b.created_at|hk_time}}</td></tr>
+{% else %}<tr><td colspan="6">暂无批次</td></tr>{% endfor %}</table></section>
+{% endif %}
+{% else %}
+{% set m=batch.metadata %}
+<section><div class="bar"><h2>{{m.external_id}} · R{{batch.revision}}</h2><span>{{ds.code}} / {{m.source_id}} / {{m.manifest_id}}</span>
+{% if batch.id %}<span class="push">{{batch.actor}} · {{batch.created_at|hk_time}}</span>{% endif %}
+{% if replay %}<mark>已导入</mark>{% endif %}</div>
+<p>{{m.start}} — {{m.end}}</p><div class="grid"><div>用途　{{m.purpose}}</div><div>采样规则　{{m.sampling}}</div><div>标注规范　{{m.spec}}</div></div>
+<p>清单 SHA-256　<code>{{batch.manifest_sha256}}</code></p>
+{% if delta %}<p>变更　{{delta|join(' · ')}}</p>{% endif %}
+<table><thead><tr><th>输入行数</th>{% for k in outcomes %}<th>{{k}}</th>{% endfor %}</tr></thead>
+<tr><td>{{rows|length}}</td>{% for k in outcomes %}<td>{{batch.counts.get(k,0)}}</td>{% endfor %}</tr></table></section>
+<section><h2>来源行</h2><table><thead><tr><th>原行 / 样本</th><th>图片 / 标注</th><th>场景 / 集合</th><th>结果</th><th>异常 / 变更</th></tr></thead>
+<tbody>{% for r in rows %}<tr><td>{{r.line}} · {{r.source_key or '—'}}{% if r.sample_revision %} · R{{r.sample_revision}}{% endif %}
+<details><summary>采集信息</summary>{{r.captured_at}}<br>摄像头 {{r.camera_id or '—'}}<br>视频 {{r.video_id or '—'}}<br>片段 {{r.clip_id or '—'}}<br>事件 {{r.event_id or '—'}}<br>帧号 {{r.frame_no or '—'}}<br>父样本 {{r.parent_key or '—'}}{% if r.transform %}<br>变换 {{r.transform}}{% endif %}</details></td>
+<td>{{r.image_ref or '—'}}<br>{{r.label_ref or '—'}}
+{% if r.image or r.label %}<details><summary>文件摘要</summary>{% for f in [r.image,r.label] if f %}{{f.bytes}} B {% if f.size %} · {{f.size|join(' × ')}}{% endif %}<br><code>{{f.sha256}}</code><br>{% endfor %}</details>{% endif %}</td>
+<td>{{r.scene or '—'}} · {{r.requested_split or '—'}}</td>
+<td><mark data-project-status="{{'待核实' if r.outcome in ('隔离','异常') else '研发中' if r.outcome=='变更' else '维护中'}}">{{r.outcome}}</mark>{% if r.label and r.label.empty %}<small>空标注 · 待确认</small>{% endif %}</td>
+<td>{{r.quarantine}} {{r.issues|join(' · ')}} {{r.changes|join(' · ')}}</td></tr>{% endfor %}</tbody></table>
+{% if preview %}<form class="bar" method="post" action="{{root}}/{{ds.id}}/batches/confirm">{{identity()}}
+{% for k,v in m.items() %}<input type="hidden" name="{{k}}" value="{{v}}">{% endfor %}
+<input type="hidden" name="expires" value="{{expires}}"><input type="hidden" name="head" value="{{head}}">
+<input type="hidden" name="signature" value="{{signature}}">
+{% if changed %}<label><input type="checkbox" name="confirm_change" value="yes" required> 确认变更</label>{% endif %}
+<button class="push">{{'查看原批次' if replay else '确认导入'}}</button></form>{% endif %}</section>
+{% endif %}

@@ -1,5 +1,24 @@
+{% macro register_button(item,uid,revision,button='登记模型') %}
+{% set best=item.files.get('best',{}).get('state','未关联') %}
+{% set last=item.files.get('last',{}).get('state','未关联') %}
+<form class="bar" method="post" action="/projects/{{p.id}}/models/check">
+<input type="hidden" name="token" value="{{token}}"><input type="hidden" name="uid" value="{{uid}}">
+<input type="hidden" name="revision" value="{{revision}}">
+<select name="role" aria-label="检查点">
+{% for role,state in [('best',best),('last',last)] %}
+<option value="{{role}}" {% if state!='可读' %}disabled{% elif role=='best' or best!='可读' %}selected{% endif %}>{{role}}.pt{% if state!='可读' %} · {{state}}{% endif %}</option>
+{% endfor %}</select>
+{% if best=='可读' or last=='可读' %}<button>{{button}}</button>{% else %}<mark>无可读权重</mark>{% endif %}</form>
+{% endmacro %}
+
+{% macro register_row(row,item) %}
+{% if row.action=='跳过' %}{{register_button(item,row.uid,row.version)}}
+{% elif row.action in ('新增','更新') %}<small>{{'待导入' if row.action=='新增' else '待更新'}}</small>{{register_button(item,item.data.run_id,0)}}
+{% else %}<mark>{{row.action}}</mark>{% endif %}
+{% endmacro %}
+
 {% macro result_link(r,line,rev=0) %}
-<a href="/projects/{{p.id}}/results?{{ {'uid':r.data.run_id,'line':line,'revision':rev}|urlencode }}"><b>Results ↗</b></a>
+<a class="btn" href="/projects/{{p.id}}/results?{{ {'uid':r.data.run_id,'line':line,'revision':rev}|urlencode }}">Results ↗</a>
 {% endmacro %}
 
 {% macro plot(r,name,title,line,revision) %}
@@ -16,14 +35,14 @@
 {% for label in ['配置','训练集','验证集','配置测试集'] %}
 <tr><td>{{label}}</td><td>{{splits.get(label) or ('未声明' if label=='配置测试集' and splits.get('训练集') else '-')}}</td></tr>{% endfor %}
 {% if splits.get('配置状态') %}<tr><td>读取状态</td><td>{{splits['配置状态']}}</td></tr>{% endif %}
-{% if scenes.new_scene %}<tr><td>new_scene · 新场景独立测试</td><td>{{scenes.new_scene}}<small>历史清单 120 张 · 以历史清单为准。原数据目录 data/helm_finetune_dataset-20261221/test/images 在 2026-12-31 核查时未找到。</small></td></tr>{% endif %}
+{% if scenes.new_scene %}<tr><td>new_scene · 新场景独立测试</td><td>{{scenes.new_scene}}<small>历史清单 120 张</small></td></tr>{% endif %}
 {% if scenes.old_scene %}<tr><td>old_scene · V6 验证集</td><td>{{scenes.old_scene}}<small>历史清单 4,683 张 · {{scenes['清单目录']}} 下的 v6_val_non_soft.csv（4,641）与 v6_val_soft.csv（42）</small></td></tr>{% endif %}
 </table>
 {% endmacro %}
 
 {% macro metrics(r, show_last=true) %}
 {% if r.data.metrics_summary %}
-<h3>metrics_summary · 索引摘要</h3><small>来自 experiments/index.csv 的文字摘要，按原文展示。</small>
+<h3>metrics_summary · 索引摘要</h3><small>来源 · experiments/index.csv</small>
 <table><thead><tr><th>指标</th><th>记录值</th></tr></thead>
 {% for part in r.data.metrics_summary.split(';') if part.strip() %}{% set pair=part.partition('=') %}
 <tr><td>{{pair[0]}}</td><td>{{pair[2] or '-'}} </td></tr>{% endfor %}</table>{% else %}<table><tr><th>metrics_summary</th><td>-</td></tr></table>{% endif %}
@@ -34,12 +53,16 @@
 {% for name,value in v.items() %}<tr><td>{{name}}</td><td>{{value if value is not none else '未计算'}}</td>
 {% if k!='epochs.末轮' %}<td>{% if name.startswith('old_scene') %}{{'V6 验证集' if r.get('scenes',{}).old_scene else '旧场景 · 待核实'}}{% elif name.startswith('new_scene') %}{{'new_test.csv 独立测试' if r.get('scenes',{}).new_scene else '新场景 · 待核实'}}{% elif k.endswith('best_val') %}验证集{% else %}见来源报告{% endif %}</td>{% endif %}</tr>{% endfor %}</table>
 {% endfor %}
-<small>保留原始数值，未注明的单位和计算条件待核实。未计算不计为 0。</small>
 {% endmacro %}
 
-{% macro evidence(r,line,revision=0) %}
-<details><summary>参数、来源及指标</summary>
-<div class="data-pair"><div>{{datasets(r)}}</div>{{plot(r,'labels.jpg','训练标签分布',line,revision)}}</div>
+{% macro epoch_table(item,columns) %}
+{% set epochs=item.metrics['逐轮'] %}
+<small>{{item.files.get('epochs',item.files.get('results',{})).path}}</small>
+<div class="scroll"><table><thead><tr><th>epoch</th>{% for k in columns %}<th>{{k}}</th>{% endfor %}</tr></thead>
+{% for row in epochs %}<tr><td>{{row.get('epoch','—')}}</td>{% for k in columns %}<td>{{row.get(k,'—')}}</td>{% endfor %}</tr>{% endfor %}</table></div>
+{% endmacro %}
+
+{% macro parameters(r) %}
 <h3>运行与参数</h3><table>
 <tr><th>字段</th><th>值</th></tr>
 {% for k in 'run_id index_id index_line group task batch imgsz optimizer seed date model dataset epochs lr0 freeze device status config summary results log weights'.split() %}<tr><th>{{k}}</th><td>{{r.data.get(k) or '-'}}</td></tr>{% endfor %}
@@ -47,6 +70,12 @@
 <tr><th>训练目录</th><td>{{r.directory or '待核实'}}</td></tr></table>
 <h3>关联产物</h3><table><tr><th>类型</th><th>状态</th><th>文件 / SHA-256</th></tr>
 {% for k,f in r.files.items() %}<tr><td>{{k}}</td><td>{{f.state}}</td><td>{{f.path}}<small>{{f.native_run}} {{f.sha256}}</small></td></tr>{% endfor %}</table>
+{% endmacro %}
+
+{% macro evidence(r,line,revision=0) %}
+<details><summary>参数、来源及指标</summary>
+<div class="data-pair"><div>{{datasets(r)}}</div>{{plot(r,'labels.jpg','训练标签分布',line,revision)}}</div>
+{{parameters(r)}}
 {{metrics(r, show_last=false)}}
 </details>
 {% endmacro %}

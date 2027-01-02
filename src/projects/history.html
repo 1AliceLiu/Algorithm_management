@@ -2,32 +2,63 @@
 {% for k,v in counts.items() %}<mark>{{k}} {{v}}</mark>{% endfor %}
 {% endmacro %}
 {% from 'experiment.html' import evidence, result_link with context %}
-<div class="bar"><h1>{{p.name}} · 历史实验</h1>
-<form class="push" method="post" action="/projects/{{p.id}}/history">
+{% if batch_detail %}
+<div class="bar"><h1>{{p.name}} · 导入批次 #{{batch_detail.id}}</h1>
+<a class="push" href="/projects/{{p.id}}/history">← 历史实验</a></div>
+<section class="records">
+<div class="bar"><h2>本批次导入的实验</h2><small class="push">{{batch_detail.created_at}}</small></div>
+<p>项目运行数 · 导入前 {{run_counts.prior}} → 导入后 {{run_counts.saved}}</p>
+<p>{{totals(batch_detail.receipt.counts)}}</p>
+{% if runs %}
+<table><thead><tr><th style="width:55%">实验目录</th><th>变更</th><th>修订</th></tr></thead>
+<tbody>{% for r in runs %}
+<tr><td><a style="text-decoration:underline" href="/projects/{{p.id}}/results?{{ {'uid':r.run_id,'revision':r.revision}|urlencode }}">{{r.payload.directory}} ↗</a></td>
+<td>{{'新增' if r.revision==1 else '更新'}}</td><td>{{r.revision}}</td></tr>
+{% endfor %}</tbody></table>
+{% endif %}
+{% if hidden %}<small>当前不可查看 · {{hidden}} 条实验已隐藏</small>{% endif %}
+</section>
+{% else %}
+<div class="bar history-header"><h1>{{p.name}} · 历史实验</h1>
+<form class="push history-actions" method="post" action="/projects/{{p.id}}/history">
 <input type="hidden" name="token" value="{{token}}">
-<button name="action" value="reimport" {% if p.status=='已归档' %}disabled title="已归档项目只读"{% else %}title="重新扫描 runs/，仅写入新增和变化的实验"{% endif %}>重新导入</button>
-</form><a class="btn" href="/projects/{{p.id}}/compare">实验对比</a><a href="/projects/{{p.id}}">返回项目</a></div>
+<button name="action" value="reimport" {% if p.status=='已归档' %}disabled title="已归档项目只读"{% else %}title="重新扫描 runs/，仅写入新增和变化的实验"{% endif %}>{{'全项目重新导入' if filtered else '重新导入'}}<svg aria-hidden="true" viewBox="0 0 20 20"><path d="M16.5 8a6.8 6.8 0 1 0-.6 5.5M16.5 3.5V8H12"/></svg></button>
+<a href="/projects/{{p.id}}/compare">实验对比<svg aria-hidden="true" viewBox="0 0 20 20"><path d="M3 10h14m-6-6 6 6-6 6"/></svg></a>
+<a href="/models?project={{p.id}}#lineage">模型继承树<svg aria-hidden="true" viewBox="0 0 20 20"><path d="M3 10h14m-6-6 6 6-6 6"/></svg></a>
+</form><a href="/projects/{{p.id}}">返回项目</a></div>
 <section class="records"><table><tr><th>主机</th><td>{{host}}</td><th>项目目录</th><td>{{p.path}}</td></tr>
 <tr><th>导入来源</th><td>{{p.path}}/runs/</td><th>扫描时间</th><td>{{scanned or '暂无'}} UTC</td></tr></table></section>
-{% for job in jobs if job.id==batch %}<section role="status">批次 #{{job.id}} 已完成 {{totals(job.receipt.counts)}}</section>{% endfor %}
+{% for job in jobs if job.id==batch %}<section role="status">批次 #{{job.id}} 已完成 {{totals(job.receipt.counts)}}　<a class="btn" href="/projects/{{p.id}}/history/batches/{{job.id}}">查看本批次实验 ↗</a></section>{% endfor %}
 {% if scan_error %}<section role="alert">{{scan_error}} 以下为上次快照。</section>
 {% elif refreshed and result and not result.changes %}<section role="status">已重新扫描，没有可写入的变化，未创建导入批次。</section>{% endif %}
 <section class="records"><div class="bar"><h2>{{'历史记录' if p.status=='已归档' else '导入预览'}}</h2>
-{% if jobs %}<div class="push">导入批次</div><div>{% for job in jobs %}<div>{{job.id}} · {{job.created_at}}</div>{% endfor %}</div>{% endif %}
+{% if jobs %}<div class="push">导入批次</div><div style="min-width:0;overflow-wrap:anywhere">{% for job in jobs %}
+<div><a style="text-decoration:underline;text-underline-offset:3px" href="/projects/{{p.id}}/history/batches/{{job.id}}">{{job.id}} · {{job.created_at}} ↗</a></div>
+{% endfor %}</div>{% endif %}
 </div>
 {% if result %}
+<form class="bar" method="get">
+{% for key,label in [('training','训练状态'),('evaluation','评估状态')] %}
+<select name="{{key}}" aria-label="{{label}}"><option value="">全部{{label}}</option>
+{% for state in filters[key] %}<option {{'selected' if params.get(key)==state}}>{{state}}</option>{% endfor %}</select>
+{% endfor %}
+<label><input type="checkbox" name="pending" value="true" {{'checked' if pending}}> 已完成待独立评估</label>
+<div class="row-actions"><button>筛选</button><a class="btn" href="/projects/{{p.id}}/history">重置</a></div>
+</form>
+{% if filtered %}<p role="status">匹配 {{entries|length}} / {{result.plan|length}} 条</p>{% else %}
 <p>{{totals(result.counts)}} · 实验目录 {{result.plan|length}} 个 · CSV 数据行 {{source.index_count if source.get("index_count") is not none else "-"}}</p>
-<table><thead><tr><th>实验目录 / 序号</th><th>训练 / 评估</th><th>结果</th></tr></thead>
-{% for row in result.plan %}{% set item=source.rows[loop.index0] %}
+{% endif %}
+<table><thead><tr><th>实验目录 / 序号</th><th>训练 / 评估</th><th class="result-action">结果</th></tr></thead>
+{% for row,item in entries %}
 <tr><td><b>{{item.directory or row.uid or '无编号'}}</b><small>第 {{row.line}} 行</small>{% if row.action in ("冲突","异常") %}<small>{{row.reason}}</small>{% endif %}</td>
 <td>{{row.training}}<small>{{row.evaluation}}</small></td>
-<td>{% if item.data %}{{result_link(item,row.line)}}{% endif %}</td></tr>
+<td>{% if row.action=='跳过' %}<a class="btn" href="/projects/{{p.id}}/results?{{ {'uid':row.uid,'revision':row.version}|urlencode }}">Results ↗</a>{% elif item.data %}{{result_link(item,row.line)}}{% endif %}</td></tr>
 {% if item.data %}<tr><td colspan="3">{{evidence(item,row.line)}}</td></tr>{% endif %}
 {% endfor %}</table>
-{% if result.changes and not scan_error %}
+{% if result.changes and not scan_error and not filtered %}
 <form method="post" action="/projects/{{p.id}}/history">
 <input type="hidden" name="token" value="{{token}}"><input type="hidden" name="digest" value="{{result.digest}}">
-<button>确认导入 {{result.changes|length}} 条</button></form>
+<button>确认导入 {{result.changes|length}} 条实验记录</button></form>
 {% endif %}
 {% elif p.status=='已归档' %}{% for r in runs %}{% set v=r.payload %}
 <table><tr><td>{{v.directory or r.run_id}} · 修订 {{r.revision}} · 批次 #{{r.batch_id}}</td><td>{{v.training}} / {{v.evaluation}}</td><td>{{result_link(v,0,r.revision)}}</td></tr>
@@ -35,3 +66,4 @@
 {% else %}<p>暂无符合条件的已导入实验。</p>{% endfor %}
 {% else %}<p>{{source.error or '暂无可用快照。请刷新目录快照。'}}</p>{% endif %}
 </section>
+{% endif %}

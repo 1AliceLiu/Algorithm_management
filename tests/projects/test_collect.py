@@ -53,6 +53,60 @@ with TemporaryDirectory() as d:
     assert len(collect(root)["rows"]) == 2
     (run / "results.png").unlink()
     assert [r["directory"] for r in collect(root)["rows"]] == ["runs/direct"]
+    args = direct / "args.yaml"
+    ref = "runs/detect/base/weights/best.pt"
+    for prefix in ("", "./", str(root)+"/", "/workspace/", f"/workspaces/{root.name}/"):
+        assert module["initial_weight"](root, dict(model=prefix+ref)) == ref
+    for path in ("../"+ref, "model.yaml", "https://example.org/net.pt", None):
+        assert not module["initial_weight"](root, dict(model=path))
+    args.write_text(f"model: net.yaml\npretrained: {ref}\n")
+    assert collect(root)["contexts"]["runs/direct"]["initial_weight"] == ref
+    args.write_text(f"model: {ref}\nresume: runs/direct/weights/last.pt\n")
+    ctx = collect(root)["contexts"]["runs/direct"]
+    assert ctx["resumed"] and ctx["initial_weight"] == "runs/direct/weights/last.pt"
+    args.write_text("name: demo\ndata: labels.yaml\n")
+    labels = root / "labels.yaml"
+    labels.write_text("nc: 2\nnames: {1: helmet, 0: head}\n")
+    ctx = collect(root)["contexts"]["runs/direct"]
+    assert ctx["run_name"] == "demo" and ctx["classes"] == "0: head, 1: helmet"
+    labels.write_text("names: {1: helmet}\n")
+    assert "classes" not in collect(root)["contexts"]["runs/direct"]
+    meta = direct / "experiment.json"
+    meta.write_text('{"run_name":"other","class_order":["cat","dog"]}')
+    assert "classes" not in collect(root)["contexts"]["runs/direct"]
+    meta.write_text('{"run_name":"direct","class_order":["cat","dog"]}')
+    assert collect(root)["contexts"]["runs/direct"]["classes"] == "0: cat, 1: dog"
+    args.write_text("single_cls: true\ndata: labels.yaml\n")
+    assert "classes" not in collect(root)["contexts"]["runs/direct"]
+    for f in (args, labels, meta):
+        f.unlink()
+    weights = direct / "weights"
+    weights.mkdir()
+    best = weights / "best.pt"
+    ref = hashlib.sha256(b"runs/direct/weights/best.pt").hexdigest()
+    check = module["checkpoint"]
+    assert check(root, ref)["status"] == "文件缺失"
+    best.write_bytes(b"abc")
+    measured = check(root, ref)
+    assert measured["size"] == 3 and measured["sha256"] == hashlib.sha256(b"abc").hexdigest()
+    assert check(root, ref) == measured
+    best.write_bytes(b"xyz")
+    assert check(root, ref)["sha256"] != measured["sha256"]
+    from unittest.mock import patch
+    original_read = os.read
+    def mutate(fd, limit):
+        chunk = original_read(fd, limit)
+        if chunk:
+            best.write_bytes(b"x")
+        return chunk
+    with patch("os.read", side_effect=mutate):
+        assert check(root, ref)["status"] == "读取期间文件变化"
+    best.unlink()
+    best.symlink_to(exp / "summary.json")
+    assert "sha256" not in check(root, ref)
+    best.unlink()
+    assert "sha256" not in check(root, "../../other")
+    print("PASS: checkpoint size, content, concurrent change, symlink, missing file and unknown key")
     (root / "eval.yaml").write_text("test: images/test\n")
     test = direct / "test_metrics.json"
     for split, data, valid in [("test", "/workspace/eval.yaml", True), ("val", "eval.yaml", False),

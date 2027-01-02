@@ -75,14 +75,18 @@ def canonical(payload):
     return result
 
 
-def preview(db, project, source):
-    current = {r["run_id"]: r for r in db.execute(
+def latest(db, project):
+    return {r["run_id"]: dict(r, payload=canonical(r["payload"])) for r in db.execute(
         """SELECT DISTINCT ON (run_id) run_id,revision,payload FROM runs
            WHERE project_id=%s ORDER BY run_id,revision DESC""", (project["id"],))}
+
+
+def preview(db, project, source, *, current=None):
+    if current is None:
+        current = latest(db, project)
     aliases = {}
     for key, record in current.items():
-        payload = record["payload"] = canonical(record["payload"])
-        directory = payload.get("directory")
+        directory = record["payload"].get("directory")
         if directory and key != directory:
             aliases.setdefault(directory, []).append(key)
     rows = source["rows"]
@@ -133,10 +137,17 @@ def preview(db, project, source):
                 counts={k: sum(p["action"] == k for p in plan) for k in ACTIONS})
 
 
-def confirm(db, project, source, digest):
+def confirm(db, project, source, digest, *, only_uid=None):
     result = preview(db, project, source)
     if digest is not None and digest != result["digest"]:
         raise HTTPException(409, "快照、项目或运行记录已更新，请重新预览")
+    if only_uid is not None:
+        selected = [p for p in result["plan"] if p["uid"] == only_uid and p["action"] in ("新增", "更新")]
+        changes = [r for r in result["changes"] if r[0] == only_uid]
+        if len(selected) != 1 or len(changes) != 1:
+            raise HTTPException(409, "实验已变化，请重新选择")
+        result.update(plan=selected, changes=changes,
+                      counts={k: int(k == selected[0]["action"]) for k in ACTIONS})
     if not result["changes"]:
         return None
     receipt = dict(plan=result["plan"], counts=result["counts"])

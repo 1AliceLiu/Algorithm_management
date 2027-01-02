@@ -1,0 +1,186 @@
+{% macro field(key,label,value='',required=false,readonly=false) -%}
+<label>{{label}}<input name="{{key}}" value="{{value or ''}}" maxlength="1000" {{'required' if required}} {{'readonly' if readonly}}></label>
+{%- endmacro %}
+{% macro hidden(name,value) %}<input type="hidden" name="{{name}}" value="{{value}}">{% endmacro %}
+{% macro link(x) %}<a href="/models/{{x.id}}">{{x.name}} · V{{x.version}} ↗</a>{% endmacro %}
+{% macro source_link(id,uid,revision) %}<a href="/projects/{{id}}/results?{{ {'uid':uid,'revision':revision}|urlencode }}">{{uid}} · 修订 {{revision}} ↗</a>{% endmacro %}
+{% macro fact(label,value) %}<div><small>{{label}}</small>{{value or '待核实'}}</div>{% endmacro %}
+
+{% macro lineage(project_id,current=0) %}
+<ul class="lineage">
+{% for n in tree recursive %}
+<li><div{% if n.version and n.version.id==current %} aria-current="true"{% endif %}>
+{% if n.base %}<span>初始权重</span><code>{{n.base}}</code>
+{% elif n.run %}{% set r=n.run %}
+{% if n.label %}<span title="{{r.context.initial_weight or ''}}">{{n.label}}{{' · 未核实' if n.readable is false}}</span>{% endif %}
+<a href="/projects/{{project_id}}/results?{{ {'uid':r.item.data.run_id,'revision':r.revision,'line':r.line}|urlencode }}">{{r.name}} ↗</a>
+{% if n.weight %}<code>{{n.weight}}</code>{% endif %}
+{% for x in n.registered %}<span>{{link(x)}} · {{x.role}}</span>{% endfor %}
+{% else %}{{link(n.version)}}<span>{{n.version.role}}</span>{% if n.version.id==current %}当前版本{% endif %}
+{% endif %}
+</div>{% if n.children %}<ul>{{loop(n.children)}}</ul>{% endif %}</li>
+{% endfor %}
+</ul>
+{% endmacro %}
+
+{% if picking %}
+{% from 'experiment.html' import register_row, result_link with context %}
+<div class="bar"><h1>{{p.name}} · 从历史实验登记</h1><a class="push" href="/models?project={{p.id}}">← 模型中心</a></div>
+{% if result and result.plan %}
+<section class="records picker-model">
+{% for row in result.plan %}{% set item=source.rows[loop.index0] %}
+<div class="bar" style="padding:16px 0;border-bottom:1px solid #ddd">
+<div style="flex:1 1 290px;min-width:0;overflow-wrap:anywhere">
+<b>{{item.directory or row.uid or '无编号'}}</b>
+{% if row.action=='跳过' %}<small>{{source_link(p.id,row.uid,row.version)}}</small>
+{% elif item.data %}<small>{{result_link(item,row.line)}}</small>{% endif %}
+</div><div>{{register_row(row,item)}}</div></div>
+{% endfor %}
+</section>
+{% else %}<section>暂无可登记的实验　<a class="btn" href="/projects/{{p.id}}/history">历史实验 ↗</a></section>{% endif %}
+{% elif view=='models' %}
+<div class="bar"><h1>模型中心</h1><span>{{items|length}} 个版本</span>
+{% for x in projects if x.id==project %}
+<a class="push" href="/projects/{{x.id}}/history{{'?register=true' if x.status!='已归档'}}">{{'从历史实验登记' if x.status!='已归档' else '历史实验'}}</a>
+{% if x.status!='已归档' %}<a class="btn" href="/projects/{{x.id}}/models/new">登记外部模型</a>{% endif %}
+{% endfor %}</div>
+<section><form class="bar">
+<select name="project" aria-label="项目"><option value="0">全部项目</option>
+{% for x in projects %}<option value="{{x.id}}" {{'selected' if x.id==project}}>{{x.name}}</option>{% endfor %}</select>
+{% for key,label,opts in [('framework','框架',frameworks),('fmt','格式',formats),('state','生命周期',lifecycle)] %}
+<select name="{{key}}" aria-label="{{label}}"><option value="">全部{{label}}</option>
+{% for x in opts %}<option value="{{x}}" {{'selected' if params.get(key)==x}}>{{lifecycle[x] if key=='state' else x}}</option>{% endfor %}</select>
+{% endfor %}<button>筛选</button><a href="/models">重置</a></form></section>
+<section>
+{% if items %}<table><thead><tr>{% for title in ['模型 / 版本','项目','框架 / 格式','检查点','内容核验','生命周期','负责人'] %}<th>{{title}}</th>{% endfor %}</tr></thead>
+{% for x in items %}<tr><td>{{link(x)}}<small>{{x.created_at|hk_time(true)}}</small></td><td>{{x.project}}</td>
+<td>{{x.framework}} · {{x.format}}</td><td>{{x.role}}</td><td>{{x.verification}}</td><td>{{lifecycle[x.state]}}</td><td>{{x.card.owner}}</td></tr>{% endfor %}
+</table>{% else %}<div class="empty"><h2>暂无模型版本</h2></div>{% endif %}
+</section>
+{% if project %}<section id="lineage"><h2>模型继承树 · 训练配置</h2>
+{% if tree %}{{lineage(project)}}{% else %}<p>暂无可展示的实验</p>{% endif %}</section>
+{% else %}<section><h2>按项目登记</h2><table>
+{% for x in projects if x.status!='已归档' %}<tr><td>{{x.name}}</td><td><a class="btn" href="/models?project={{x.id}}#lineage">模型继承树 ↗</a></td><td><a class="btn" href="/projects/{{x.id}}/history?register=true">从历史实验登记 ↗</a></td><td><a class="btn" href="/projects/{{x.id}}/models/new">登记外部模型 ↗</a></td></tr>{% endfor %}
+</table></section>{% endif %}
+{% elif view=='registration' %}
+<div class="bar"><h1>{{p.name}} · 登记模型版本</h1><a class="push" href="/models?project={{p.id}}">模型中心</a></div>
+{% if run %}{% set item=run.item %}
+<section class="records"><div class="bar"><h2>{{role}}.pt</h2><mark>{{'摘要冲突' if conflict and result.sha256 else result.status}}</mark>
+{% if run.revision %}{{source_link(p.id,item.data.run_id,run.revision)}}{% else %}<mark>待入库 · {{item.directory}}</mark>{% endif %}
+<a class="push" href="/projects/{{p.id}}/history?register=true">重选实验</a></div>
+<div class="grid">{{fact('文件',p.path ~ '/' ~ path)}}{{fact('字节数',result.size)}}{{fact('修改时间',result.modified|hk_time)}}</div>
+{{fact('报告 SHA-256',reports|join(' · '))}}{{fact('实测 SHA-256',result.sha256)}}
+{% for x in versions if x.path==path %}<p>{{link(x)}} · {{ '内容相同' if result.sha256 and result.sha256==x.sha256 else '内容已变化' if result.sha256 else '待核实' }}</p>{% endfor %}
+{% if conflict and result.sha256 %}<p role="alert">报告与实测摘要不一致，登记后标为摘要冲突。</p>{% endif %}
+</section>{% endif %}
+{% if p.status!='已归档' and (not run or result.sha256) %}
+<form action="/projects/{{p.id}}/models" method="post">
+{{hidden('token',token)}}
+{% if run %}
+{{hidden('uid',item.data.run_id)}}{{hidden('revision',run.revision)}}{{hidden('role',role)}}{{hidden('expected',result.sha256)}}{{hidden('snapshot',proof)}}
+{% else %}
+<section><div class="bar"><h2>外部来源</h2><mark>待核实</mark></div><div class="grid">
+{{field('external','文件位置','',true)}}{{field('format','格式','',true)}}{{field('provenance','来源凭据 / 引用','',true)}}{{field('report','报告 SHA-256')}}</div></section>
+{% endif %}
+<section><h2>模型定义</h2>
+<div class="grid">
+<label class="wide">已有模型<select name="model_id"><option value="0">新建模型定义</option>
+{% for m in definitions if not run or not item.data.task or m.task==item.data.task %}<option value="{{m.id}}">{{m.name}} · {{m.task}} · {{m.classes or '类别待核实'}}</option>{% endfor %}
+</select></label>
+{{field('name','新模型名称',defaults.name)}}{{field('task','任务',defaults.task,readonly=run and item.data.task)}}
+{{field('inputs','输入规格',defaults.inputs)}}{{field('outputs','输出格式',defaults.outputs)}}
+<div class="wide">{{field('classes','类别顺序',defaults.classes)}}</div>
+</div></section>
+<section><h2>版本信息</h2><div class="grid">
+{% if run and run.context.initial_weight %}{{fact('初始权重',run.context.initial_weight)}}{% endif %}
+{{field('owner','负责人',p.owner,true)}}{{field('framework','框架',p.framework,true)}}
+{{field('architecture','模型架构',run.context.model_architecture if run else '')}}
+<label>父版本<select name="parent">
+{% if suggested %}<option value="-{{suggested.id}}" selected>自动识别 · {{suggested.name}} · V{{suggested.version}}</option>{% endif %}
+<option value="0">未关联</option>{% for x in versions %}<option value="{{x.id}}">{{x.name}} · V{{x.version}}</option>{% endfor %}</select></label>
+<label class="wide">变更说明<textarea name="note" maxlength="1000" required></textarea></label>
+</div></section>
+<div class="bar" style="position:sticky;bottom:0;background:white;padding:12px 0;border-top:1px solid #ccc">
+<button class="push">{{'导入本条实验并保存模型版本' if run and not run.revision else '保存模型版本'}}</button></div></form>
+{% endif %}
+{% else %}
+<div class="bar"><h1>{{v.name}} · V{{v.version}}</h1><mark>{{lifecycle[v.state]}}</mark>
+<a class="push" href="/models?project={{p.id}}">← {{p.name}} · 模型中心</a></div>
+<section><h2>模型卡</h2>
+<div class="grid">{{fact('模型 ID / 版本 ID',v.model_id ~ ' / ' ~ v.id)}}{{fact('负责人',v.card.owner)}}{{fact('登记时间',v.created_at|hk_time)}}
+{{fact('架构',v.card.architecture)}}{{fact('任务',v.task)}}{{fact('框架',v.framework)}}
+{{fact('输入',v.inputs)}}{{fact('输出',v.outputs)}}{{fact('类别顺序',v.classes)}}{{fact('变更说明',v.card.note)}}
+</div>
+<div class="bar"><h3>版本关系</h3><a class="push" href="/models?project={{p.id}}#lineage">查看训练继承树 ↗</a></div>
+{% if v.card.context.initial_weight %}{{fact('初始权重',v.card.context.initial_weight)}}{% endif %}
+{{lineage(p.id,v.id)}}
+<div class="grid">
+<div><small>父模型</small>{% for x in versions if v.parent_id==x.id %}{{link(x)}}{% else %}未关联{% endfor %}</div>
+<div><small>直接微调版本</small>{% for x in versions if x.parent_id==v.id %}<div>{{link(x)}}</div>{% else %}—{% endfor %}</div>
+<div><small>其他同系列版本</small>{% for x in versions if x.model_id==v.model_id and x.id not in (v.id,v.parent_id) and x.parent_id!=v.id %}<div>{{link(x)}}</div>{% else %}—{% endfor %}</div>
+</div></section>
+<section class="records"><div class="bar"><h2>{{v.role}} · {{v.format}}</h2><mark>{{v.verification}}</mark>
+{% if origin and p.status!='已归档' %}<form class="push" method="post" action="/models/{{v.id}}/verify">{{hidden('token',token)}}<button>重新核验</button></form>{% endif %}</div>
+<div class="grid">{{fact('产物 ID',v.artifact_id)}}{{fact('登记字节数',v.card.original.size)}}{{fact('登记时文件修改时间',v.card.original.modified|hk_time)}}</div>
+{{fact('文件位置',p.path ~ '/' ~ v.path if origin else v.path)}}{{fact('报告 SHA-256',v.card.reports|join(' · '))}}{{fact('登记 SHA-256',v.sha256)}}
+{% if checks %}<details><summary>路径核验历史 · {{checks|length}}　{{v.checked_at|hk_time}}</summary>
+{% for check in checks %}<p>{{check.checked_at|hk_time}} · {{check.result.status}} · {{check.result.size or '—'}} 字节<br>{{check.result.sha256 or '—'}}<br>文件修改时间 · {{check.result.modified|hk_time or '—'}}</p>{% endfor %}</details>{% endif %}
+</section>
+<section class="records"><h2>训练来源</h2>
+{% if origin %}
+{% from 'experiment.html' import parameters, datasets, metrics, epoch_table %}
+<p>{% if current %}{{source_link(p.id,v.run_id,v.revision)}}{% else %}{{v.run_id}} · 修订 {{v.revision}}{% endif %} · 批次 #{{origin.batch_id}}</p>
+<p>最新扫描 · {{current.get('files',{}).get(v.role,{}).get('state','待核实') if current else '来源不可用'}}</p>
+<div class="grid">{{fact('数据引用',origin.payload.data.dataset)}}{{fact('数据版本',v.card.context.dataset_version)}}{{fact('代码提交',v.card.context.git_commit)}}</div>
+{% for k in ['summary','results','test'] if origin.payload.files.get(k) %}{{fact(k,origin.payload.files[k].path)}}{% endfor %}
+<details class="snapshot"{{' open' if not current}}><summary>登记时实验快照</summary>
+{{parameters(origin.payload)}}
+<h3>数据与评估范围</h3>{{datasets(origin.payload)}}
+<h3>报告指标</h3>{{metrics(origin.payload)}}
+{% if origin.payload.metrics.get('逐轮') %}<details><summary>逐轮记录 · {{origin.payload.metrics['逐轮']|length}} 条</summary>
+{{epoch_table(origin.payload,columns)}}</details>{% endif %}
+</details>
+{% else %}{{fact('外部来源',v.card.provenance)}}{{fact('训练运行',none)}}{% endif %}</section>
+<section class="records"><h2>生命周期</h2>
+{% for event in events %}
+{% set change=event.evidence %}
+<h3>{{lifecycle[change.原状态]}} → {{lifecycle[change.状态]}} · {{event.created_at|hk_time}}</h3>
+{% if change.状态!='Production' %}{{fact('证据',change.证据)}}{% endif %}
+{% if change.对比 %}<p>基线 · {% if (change.对比.uid,change.对比.revision) in visible_baselines %}{{source_link(p.id,change.对比.uid,change.对比.revision)}}{% else %}{{change.对比.uid}} · 修订 {{change.对比.revision}} · 来源不可用{% endif %}</p>
+{% for report in change.对比.reports %}{{fact('评估报告',report.path ~ ' · ' ~ report.sha256)}}{{fact('测试清单',report.manifest ~ ' · ' ~ report.snapshot)}}{% endfor %}
+{% endif %}{% endfor %}
+<p>已登记 · {{v.created_at|hk_time}}</p>
+{% if error %}<p role="alert" tabindex="-1" autofocus>{{error}}</p>{% endif %}
+{% if p.status!='已归档' and v.state!='Archived' %}
+<details{{' open' if error}}><summary>更新生命周期</summary>
+<form method="post" class="grid lifecycle" action="/models/{{v.id}}/events">
+{{hidden('token',token)}}{{hidden('seq',draft.seq if draft else v.seq)}}{{hidden('kind','生命周期')}}
+<label>新状态 *<select name="state" required><option value="">选择状态</option>
+{% for k,label in lifecycle.items() if k!=v.state or k=='Production' %}<option value="{{k}}"{{' selected' if draft.state==k}}>{{label}} · {{k}}</option>{% endfor %}</select></label>
+<label class="baseline">严格对比基线 *<select name="baseline"><option value="">未选择</option>
+{% for k,x in choices.items() %}<option value="{{k}}"{{' selected' if draft.baseline==k}}>{{x.uid}} · 修订 {{x.revision}}</option>{% endfor %}</select></label>
+{{field('evidence','证据 / 原因 *',draft.evidence,true)}}
+<div class="grid wide deployment">
+{{field('service','服务 *',draft.service)}}{{field('target','目标范围 *',draft.target)}}
+<label>生产生效时间（含时区） *<input name="effective" value="{{draft.effective or ''}}" placeholder="2027-01-02T10:30:00+08:00" maxlength="1000"></label>
+</div>
+<div class="wide">{% if draft and draft.seq!=v.seq %}<a class="btn" href="/models/{{v.id}}">刷新模型卡</a>
+{% else %}<button>保存生命周期</button>{% endif %}</div>
+</form></details>
+{% endif %}</section>
+{% for kind,records in related.items() %}
+{% set reports=v.card.context.get('reports',[]) if kind=='评估记录' else [] %}
+{% if reports or records %}
+<section class="records"><h2>关联{{kind}}</h2>
+{% for report in reports %}
+<h3>best.pt · 独立报告</h3>
+<div class="grid">{{fact('评估报告',report.path)}}{{fact('SHA-256',report.sha256)}}</div>
+{% if report.scores %}<table><thead><tr><th>指标</th><th>数值</th></tr></thead>
+{% for name,value in report.scores.items() %}<tr><td>{{name}}</td><td>{{value if value is not none else '—'}}</td></tr>{% endfor %}
+</table>{% endif %}{% endfor %}
+{% for event in records %}
+<h3>{{'生产使用' if event.kind=='生命周期' else event.kind}} · {{event.created_at|hk_time}}</h3>
+<div class="grid">{% for key,value in event.evidence.items() if value and key not in ('原状态','状态') %}{{fact(key,value|hk_time if key=='生效时间' else value)}}{% endfor %}</div>
+{% endfor %}</section>
+{% endif %}{% endfor %}
+{% endif %}

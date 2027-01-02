@@ -3,8 +3,18 @@ import hashlib
 import json
 import math
 import re
+from collections import Counter
 
 from . import history
+
+TASK_METRICS = {
+    "classify": ("metrics/accuracy_top1", "metrics/accuracy_top5"),
+    "detect": ("metrics/precision(B)", "metrics/recall(B)", "metrics/mAP50(B)", "metrics/mAP50-95(B)"),
+}
+
+
+def ratio(value):
+    return type(value) in (int, float) and 0 <= value <= 1
 
 
 def describe(item, context):
@@ -30,7 +40,12 @@ def describe(item, context):
         training = states.pop()
         reason = ("训练摘要 · early_stopped" if context.get("early_stopped")
                   else next(s for s in evidence if s in signals))
-    if context.get("reports"):
+    summary_eval = history.STATES.get(context.get("status"), ("", "待核实"))[1]
+    if summary_eval != "待核实" and summary_eval != evaluation:
+        evaluation = "待核实"
+    scores = item["metrics"].get("test.overall", {})
+    if (any(ratio(r.get("scores", {}).get(k)) for r in context.get("reports", []) for k in LABELS)
+            or (context.get("test_path") and any(ratio(scores.get(k)) for k in TASK_METRICS.get(data.get("task"), ())))):
         evaluation = "独立测试完成"
     epochs = item["metrics"].get("逐轮", [])
     ids = [r.get("epoch") for r in epochs]
@@ -55,8 +70,8 @@ def describe(item, context):
         notes.append("完成轮数缺少明确证据")
     fields = {
         "任务": data.get("task"), "实验组": data.get("group"), "模型架构": context.get("model_architecture"),
-        "初始模型 / 权重": data.get("model"), "父版本": context.get("parent_version"),
-        "计划轮数": data.get("epochs") or params.get("configured_epochs"),
+        "初始模型 / 权重": context.get("initial_weight") or data.get("model"), "父版本": context.get("parent_version"),
+        "计划轮数": data.get("epochs") if data.get("epochs") not in (None, "") else params.get("configured_epochs"),
         "日志记录数": len(ids), "末行 epoch": ids[-1] if ids else None, "已证实完成轮数": completed,
         "最佳轮次（报告）": params.get("best_epoch"),
         **{k: data.get(k) for k in ("batch", "imgsz", "optimizer", "lr0", "freeze", "seed", "device")},
@@ -67,6 +82,51 @@ def describe(item, context):
     return dict(training=training, evaluation=evaluation, reason=reason, notes=notes, fields=fields,
                 task=data.get("task") or "待核实", group=data.get("group") or "未分组",
                 baseline=status == "locked_baseline_eval_completed", context=context)
+
+
+def pending(training, evaluation):
+    return training == "已完成" and evaluation in ("待独立测试", "部分评估完成")
+
+
+def run_summary(current, source, plan):
+    """Only visible, saved runs. Never attach a new report to a different revision."""
+    visible = history.visible_dirs(source)
+    matched = {r["uid"] for r in plan if r["action"] == "跳过"}
+    rows = []
+    for uid, record in current.items():
+        item = record["payload"]
+        directory = item.get("directory")
+        if directory not in visible:
+            continue
+        context = source.get("contexts", {}).get(directory, {}) if uid in matched else {}
+        info = describe(item, context)
+        rows.append(dict(uid=uid, revision=record["revision"], directory=directory,
+                         dataset=item["data"].get("dataset"), training=info["training"],
+                         evaluation=info["evaluation"], baseline=info["baseline"],
+                         logged=bool(item["metrics"].get("逐轮")),
+                         digest=item["files"].get("epochs", {}).get("sha256"),
+                         reports=[r["path"] for r in context.get("reports", [])]))
+    # Identical logs may be copies. Do not silently merge separate run identities.
+    logs = Counter(r["digest"] for r in rows if r["digest"] and r["logged"] and not r["baseline"])
+    counts = Counter()
+    for row in rows:
+        state = row["training"]
+        if row["baseline"]:
+            row["excluded"] = "评估基线"
+        elif logs[row["digest"]] > 1:
+            row["excluded"] = "相同日志待核实"
+        elif state == "待核实" and not row["logged"]:
+            row["excluded"] = "训练证据不足"
+        if "excluded" in row:
+            counts["excluded"] += 1
+            continue
+        counts["total"] += 1
+        counts[state] += 1
+        if state in ("提前停止", "手动中止", "已停止"):
+            counts["stopped"] += 1
+        if pending(state, row["evaluation"]):
+            counts["pending"] += 1
+    return dict(rows=rows, counts=counts)
 
 
 def choices(project, source, plan):
@@ -118,7 +178,7 @@ def strict_comparison(left, right):
             if key not in x["scores"] and key not in y["scores"]:
                 continue
             delta = trend = None
-            if all(type(v) in (int, float) and 0 <= v <= 1 for v in (first, second)):
+            if ratio(first) and ratio(second):
                 delta = round((second - first) * 100, 4)
                 better = delta < 0 if key.endswith("_rate") else delta > 0
                 trend = "持平" if not delta else "改善" if better else "退化"
@@ -147,8 +207,7 @@ def compare(left, right):
         level = "仅参数与曲线"
         notes.append("任务不同、未确认或暂不支持。")
     else:
-        keys = ("metrics/accuracy_top1", "metrics/accuracy_top5") if left["task"] == "classify" else (
-            "metrics/precision(B)", "metrics/recall(B)", "metrics/mAP50(B)", "metrics/mAP50-95(B)")
+        keys = TASK_METRICS[left["task"]]
         x, y = left["item"]["metrics"], right["item"]["metrics"]
 
         def add(title, path, *sources):
@@ -156,7 +215,7 @@ def compare(left, right):
                 rows = []
                 for key in keys:
                     first, second = x.get(source, {}).get(key), y.get(source, {}).get(key)
-                    if all(type(v) in (int, float) and 0 <= v <= 1 for v in (first, second)):
+                    if ratio(first) and ratio(second):
                         rows.append((key, first, second, (second - first) * 100))
                 if rows:
                     groups.append(dict(title=title, path=path, source=source, rows=rows))

@@ -11,6 +11,7 @@ import runpy
 import sys
 import tempfile
 import yaml
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -23,7 +24,8 @@ PLOTS = ("labels.jpg", "results.png", "BoxF1_curve.png", "BoxP_curve.png", "BoxP
          "BoxR_curve.png", "confusion_matrix.png", "confusion_matrix_normalized.png")
 
 
-def read(root, name, content=False):
+@contextmanager
+def regular_file(root, name):
     path = (root / name).relative_to(root)
     if not path.parts or any(part.startswith(".") for part in path.parts):
         raise ValueError("非法引用")
@@ -35,14 +37,48 @@ def read(root, name, content=False):
             fd = child
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise ValueError("非常规文件")
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def read(root, name, content=False):
+    with regular_file(root, name) as fd:
         if content:
             with os.fdopen(fd, "rb", closefd=False) as f:
                 raw = f.read(LIMIT + 1)
             if len(raw) > LIMIT:
                 raise ValueError("文件超限")
             return raw
-    finally:
-        os.close(fd)
+
+
+def checkpoint(root, key):
+    # Only catalogued runs with a result image can be selected. No request path is opened.
+    try:
+        path = next((name for directory in scan["experiments"](root) for role in ("best", "last")
+                     if hashlib.sha256((name := f"{directory}/weights/{role}.pt").encode()).hexdigest() == key), None)
+        if not path:
+            return {"status": "实验不可用"}
+        with regular_file(root, path) as fd:
+            before = os.fstat(fd)
+            if not before.st_size:
+                return {"status": "文件为空"}
+            digest = hashlib.sha256()
+            while block := os.read(fd, 1024 * 1024):
+                digest.update(block)
+            with regular_file(root, path) as current:
+                after = os.fstat(current)
+            if any(getattr(before, field) != getattr(after, field)
+                   for field in ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")):
+                return {"status": "读取期间文件变化"}
+            return dict(status="已核验", sha256=digest.hexdigest(), size=before.st_size,
+                        modified=datetime.fromtimestamp(before.st_mtime, timezone.utc).isoformat())
+    except PermissionError:
+        return {"status": "无权读取"}
+    except FileNotFoundError:
+        return {"status": "文件缺失"}
+    except (ValueError, OSError):
+        return {"status": "文件不可用"}
 
 
 def safe(value):
@@ -62,7 +98,30 @@ def local_path(root, value):
     return value
 
 
-def split_paths(root, record, directory):
+def initial_weight(root, args):
+    resume = args.get("resume")
+    pretrained = args.get("pretrained")
+    value = resume if isinstance(resume, str) and resume else (
+        pretrained if isinstance(pretrained, str) and pretrained else args.get("model"))
+    if not safe(value) or not value.endswith(".pt") or (pretrained is False and not resume):
+        return ""
+    path = Path(local_path(root, value))
+    if ".." in path.parts or "\\" in value:
+        return ""
+    return str(path.relative_to(root) if path.is_relative_to(root) else path)
+
+
+def class_order(names, count=None):
+    if isinstance(names, dict):
+        names = [names.get(i, names.get(str(i))) for i in range(len(names))]
+    if (not isinstance(names, list) or not names or (count is not None and count != len(names))
+            or not all(safe(v) and v.strip() for v in names) or len(set(names)) != len(names)):
+        return ""
+    text = ", ".join(f"{i}: {name}" for i, name in enumerate(names))
+    return text if len(text) <= 1000 else ""
+
+
+def split_paths(root, record, directory, context=None):
     paths = {}
     try:
         config = record["dataset"]
@@ -81,6 +140,10 @@ def split_paths(root, record, directory):
             return paths
         paths["配置"] = str(root / config)
         doc = yaml.safe_load(read(root, config, True))
+        if context is not None and isinstance(doc, dict):
+            classes = class_order(doc.get("names"), doc.get("nc"))
+            if classes:
+                context["classes"] = classes
         base = root / local_path(root, str(doc.get("path") or Path(config).parent))
         for key, label in (("train", "训练集"), ("val", "验证集"), ("test", "配置测试集")):
             value = doc.get(key)
@@ -154,6 +217,13 @@ def evidence(root, record, directory, cache, context):
                     if doc.get("experiment_id") and re.fullmatch(r"[\w.-]+", doc.get("run_id", "")):
                         info["native_run"] = doc["run_id"]
                     train = doc.get("training", doc)
+                    for field in ("model", "weights"):
+                        weight = doc.get(field)
+                        digest = doc.get(field + "_sha256")
+                        if (isinstance(weight, str) and output_dir(root, weight) == directory
+                                and weight.endswith(("/weights/best.pt", "/weights/last.pt"))
+                                and isinstance(digest, str) and re.fullmatch("[a-fA-F0-9]{64}", digest)):
+                            context.setdefault(Path(weight).stem + "_reports", {})[key + "." + field] = digest.lower()
                     if key == "summary":
                         for field in ("status", "stop_reason", "git_commit", "started_at", "finished_at",
                                       "environment", "gpu", "model_architecture", "dataset_version", "parent_version"):
@@ -211,6 +281,8 @@ def evidence(root, record, directory, cache, context):
                             digest = doc["weights"].get(label + "_sha256")
                             if isinstance(digest, str) and re.fullmatch("[a-fA-F0-9]{64}", digest):
                                 params[label + " SHA-256（报告值）"] = digest
+                                if weight.endswith(f"/weights/{label}.pt"):
+                                    context.setdefault(label + "_reports", {})[key + ".weights." + label] = digest.lower()
                     if doc.get("run_dir") and output_dir(root, doc["run_dir"]) != directory:
                         return {"error": "报告与运行目录不一致"}
                 elif name.endswith(".csv"):
@@ -238,7 +310,7 @@ def evidence(root, record, directory, cache, context):
         except (TypeError, AttributeError, ValueError, KeyError, csv.Error, OverflowError, RecursionError):
             return {"error": f"{key} 报告格式异常或超限，请核对"}
     return dict(files=files, metrics=metrics, parameters=params, directory=directory,
-                splits=split_paths(root, record, directory), scenes=scenes,
+                splits=split_paths(root, record, directory, context), scenes=scenes,
                 figures=plots(root, directory, cache) if cache and directory else {})
 
 
@@ -401,10 +473,16 @@ def collect(root, cache=None):
             continue
         data.update(run_id=directory, config=directory + "/args.yaml")
         context = {}
+        args = {}
         try:
             args = yaml.safe_load(read(root, data["config"], True))
             if not isinstance(args, dict):
                 raise ValueError
+            weight = initial_weight(root, args)
+            if weight:
+                context["initial_weight"] = weight
+            if args.get("resume"):
+                context["resumed"] = True
             if args.get("split", "val") != "val":
                 context["non_val_split"] = True
             for key in ("model", "data", "epochs", "lr0", "freeze", "device", "task", "batch", "imgsz", "optimizer", "seed"):
@@ -419,6 +497,18 @@ def collect(root, cache=None):
         if "error" in details:
             item.update(details)
             continue
+        if safe(args.get("name")) and args["name"].strip() and len(args["name"]) <= 160:
+            context["run_name"] = args["name"]
+        try:
+            meta = json.loads(read(root, directory + "/experiment.json", True))
+            if isinstance(meta, dict) and meta.get("run_name", Path(directory).name) == Path(directory).name:
+                classes = class_order(meta.get("class_order"))
+                if classes:
+                    context["classes"] = classes
+        except (OSError, ValueError, RecursionError):
+            pass
+        if args.get("single_cls"):
+            context.pop("classes", None)
         stopped = re.fullmatch(r"stopped_after_(\d{1,6})_epochs", data["status"])
         if stopped:
             details["parameters"].setdefault("epochs_completed", int(stopped[1]))
@@ -442,7 +532,7 @@ def collect(root, cache=None):
                 sha256=hashlib.sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest())
 
 
-def refresh_one(key):
+def refresh_one(key, checkpoint_key=None):
     # Only a catalog key crosses the socket. Never accept a filesystem path from the client.
     projects = json.loads(Path("runtime/projects.json").read_text())["projects"]
     path = next((p for p in projects if hashlib.sha256(p.encode()).hexdigest() == key), None)
@@ -451,6 +541,10 @@ def refresh_one(key):
     root = Path(path)
     if root.resolve(strict=True) != root:
         raise ValueError("Invalid project root")
+    if checkpoint_key is not None:
+        if not re.fullmatch("[a-f0-9]{64}", checkpoint_key):
+            raise ValueError("Invalid checkpoint")
+        return json.dumps(checkpoint(root, checkpoint_key))
     update = Path("runtime/updates") / (key + ".json")
     source = collect(root, Path("runtime/figures"))
     snapshot = dict(source=BASE, time=datetime.now(timezone.utc).isoformat(), projects={path: source})
@@ -463,7 +557,8 @@ def refresh_one(key):
 
 if __name__ == "__main__" and sys.argv[1:] == ["--one"]:
     try:
-        print(refresh_one(sys.stdin.readline(66).strip()))
+        key, sep, ref = sys.stdin.readline(132).strip().partition(" ")
+        print(refresh_one(key, ref if sep else None))
     except (OSError, ValueError, RuntimeError):
         print("failed")
 elif __name__ == "__main__":

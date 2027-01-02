@@ -1,5 +1,5 @@
 """Run from the web image with python -B -."""
-from src.projects.compare import compare, describe, evaluation_rows, best_values
+from src.projects.compare import compare, describe, evaluation_rows, best_values, run_summary, pending
 
 row = dict(data=dict(task="detect", epochs="100"), metrics={"逐轮": [{"epoch": n} for n in (0, 1, 1, 3)]})
 detail = describe(row, {})
@@ -9,6 +9,34 @@ assert describe(row, {"early_stopped": True})["training"] == "提前停止"
 assert describe(row, {"status": "cancelled"})["training"] == "手动中止"
 assert describe(row, {"status": "failed"})["training"] == "训练异常"
 assert describe(row, {"status": "failed", "early_stopped": True})["training"] == "待核实"
+assert describe(dict(row, data={"epochs": 0}), {})["fields"]["计划轮数"] == 0
+assert describe(row, {"initial_weight":"a.pt"})["fields"]["初始模型 / 权重"] == "a.pt"
+assert pending("已完成", "部分评估完成") and not pending("已完成", "待核实")
+assert not pending("提前停止", "待独立测试")
+assert describe(dict(row, metrics={"test.overall":{"metrics/recall(B)":0}}),
+                {"test_path":"test"})["evaluation"] == "独立测试完成"
+for scores in ({"count":0}, {"metrics/recall(B)":2}, {"metrics/recall(B)":True}):
+    assert describe(dict(row, metrics={"test.overall":scores}), {"test_path":"test"})["evaluation"] == "待核实"
+def saved(name, status, digest):
+    return dict(revision=2, payload=dict(row, directory=name, data=dict(status=status),
+                                        files={"epochs":{"sha256":digest}}))
+
+waiting = "completed_training_not_yet_evaluated_on_independent_test"
+assert describe(dict(row, data={"status":waiting}),
+                {"status":"evaluated_on_fixed_independent_test"})["evaluation"] == "待核实"
+current = {name:saved(name, status, digest) for name,status,digest in [
+    ("done",waiting,"1"), ("early","early_stopping","2"), ("cancel","cancelled","3"),
+    ("stop","stopped_after_10_epochs","4"), ("failed","failed","5"), ("unknown","","6"),
+    ("base","locked_baseline_eval_completed","7"), ("copy","completed","8"), ("other","completed","8"),
+    ("hidden","completed","9")]}
+source = dict(rows=[dict(directory=k) for k in current if k!="hidden"],
+              contexts={"done":{"reports":[{"path":"new.json","scores":{"new_scene_mAP50":0.7}}]}})
+summary = run_summary(current, source, [{"uid":"done","action":"更新"}])
+assert len(summary["rows"]) == 9 and summary["rows"][0]["reports"] == []
+assert summary["counts"] == {"total":6, "已完成":1, "pending":1, "stopped":3, "提前停止":1, "手动中止":1,
+                             "已停止":1, "训练异常":1, "待核实":1, "excluded":3}
+assert run_summary(current, source, [{"uid":"done","action":"跳过"}])["counts"]["pending"] == 0
+print("PASS: latest visible runs, duplicates, baseline, stop categories, pending and revision isolation")
 for one,two in [("failed","completed"),("completed","failed")]:
     assert describe(dict(row, data={"status":one}), {"status":two})["training"] == "待核实"
 report = dict(snapshot="same", protocol="same", classes=["head"], scores=dict(

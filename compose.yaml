@@ -11,8 +11,22 @@ services:
       interval: 3s
       retries: 15
     restart: unless-stopped
+  dataset-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.worker
+    volumes:
+      - ./dataset_sources:/sources:ro
+    networks: [datasets]
+    read_only: true
+    cap_drop: [ALL]
+    mem_limit: 512m
+    cpus: 1
+    restart: unless-stopped
   web:
+    networks: [default, datasets]
     build: .
+    env_file: ./runtime/web.env
     environment:
       PGPASSWORD: ${APP_PASSWORD:?}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:?}
@@ -27,5 +41,10 @@ services:
     ports:
       - "127.0.0.1:18120:8000"
     restart: unless-stopped
+networks:
+  datasets:
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
 volumes:
   pgdata: {}
