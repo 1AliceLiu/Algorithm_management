@@ -1,16 +1,34 @@
 {% from 'experiment.html' import plot, datasets, metrics with context %}
-<div class="bar"><h1>{{p.name}} · 实验结果</h1><a class="push" href="/projects/{{p.id}}/history">← 历史实验</a></div>
+<div class="bar"><h1>{{p.name}} · 实验结果</h1><a class="btn push" href="/projects/{{p.id}}/compare">实验对比</a><a href="/projects/{{p.id}}/history">← 历史实验</a></div>
 <p><b>{{item.data.run_id}}</b> · {{'修订 ' ~ revision if revision else '预览 · 目录第 ' ~ item.line ~ ' 行'}}</p>
+<section class="records">
+<h2>实验详情</h2>
+<p>训练 · {{detail.training}}　评估 · {{detail.evaluation}}{% if detail.baseline %}　历史基线{% endif %}</p>
+<small>状态依据 · {{detail.reason}}{% if item.data.status %}　原始状态 · {{item.data.status}}{% endif %}</small>
+<div class="grid">{% for key in ['计划轮数','日志记录数','末行 epoch','已证实完成轮数'] %}
+<div><small>{{key}}</small><b>{{detail.fields[key] if detail.fields[key] is not none else '待核实'}}</b></div>{% endfor %}</div>
+{% if detail.notes %}<p>{{detail.notes|join(' · ')}}</p>{% endif %}
+<details><summary>训练参数、环境与产物</summary>
+<small>未找到可核实来源的字段显示为 “—”。</small>
+<table>{% for k,v in detail.fields.items() %}<tr><th>{{k}}</th><td>{{v if v is not none and v!='' else '—'}}</td></tr>{% endfor %}</table>
+<h3>来源文件</h3>
+<table>{% for name,f in item.files.items() %}<tr><th>{{name}}</th><td>{{f.path}}<small>{{f.state}} · {{f.sha256 or '未记录摘要'}}</small></td></tr>{% endfor %}</table>
+</details></section>
+{% for report in detail.context.get('reports',[]) %}
+<section class="records"><h2>固定清单独立评估</h2><small>来自最新快照，按检查点路径及报告中的 SHA-256 关联，不属于入库修订。</small>
+<p>{{report.path}}<small>清单 · {{report.manifest}}<br>检查点 · {{item.directory}}/weights/best.pt<br>权重 SHA-256（报告值） · {{detail.context.best_hash}}</small></p>
+<table><tr><th>报告指标</th><th>原始值</th></tr>{% for name,value in report.scores.items() %}<tr><td>{{name}}</td><td>{{value if value is not none else '未计算'}}</td></tr>{% endfor %}</table>
+</section>{% endfor %}
 <section class="records"><h2>数据与评估范围</h2>{{datasets(item)}}</section>
 <section class="records"><h2>训练报告</h2>
-<p>{{p.path}}/{{item.directory or '训练目录待核实'}}<small>以下图表来自本次训练目录，使用训练时的验证口径。点击图片在新窗口查看原图。</small></p>
+<p>{{p.path}}/{{item.directory or '训练目录待核实'}}</p>
 {{plot(item,'results.png','训练损失与验证指标',line,revision)}}
 <div class="plots">
 {% for file,title in [('BoxF1_curve.png','F1 与置信度'),('BoxPR_curve.png','精确率与召回率'),('BoxP_curve.png','精确率与置信度'),('BoxR_curve.png','召回率与置信度'),('confusion_matrix.png','混淆矩阵 · 样本数'),('confusion_matrix_normalized.png','混淆矩阵 · 归一化')] %}
 {{plot(item,file,title,line,revision)}}{% endfor %}</div>
 {{plot(item,'labels.jpg','训练标签分布',line,revision)}}</section>
 <section class="records"><h2>训练样本</h2>
-<small>批次图片来自当前实验目录的最新快照，点击可查看原图。</small>
+{% if revision %}<small>图片来源 · 最新目录快照</small>{% endif %}
 <div class="plots training">
 {% for i in range(3) %}{{plot(item, 'train_batch' ~ i ~ '.jpg', '训练批次 ' ~ i, line, revision)}}{% endfor %}
 </div></section>
@@ -24,7 +42,7 @@
 {% endfor %}</section>
 <section class="records"><h2>报告指标</h2>{{metrics(item)}}</section>
 {% set epochs=item.metrics.get('逐轮',[]) %}
-{% if epochs %}<section class="records"><h2>逐轮记录 · {{epochs|length}} 轮</h2>
+{% if epochs %}<section class="records"><h2>逐轮记录 · {{epochs|length}} 条</h2>
 <small>{{item.files.get('epochs',item.files.get('results',{})).path}}</small>
 <div class="scroll"><table><thead><tr><th>epoch</th>{% for k in columns %}<th>{{k}}</th>{% endfor %}</tr></thead>
 {% for row in epochs %}<tr><td>{{row.get('epoch','—')}}</td>{% for k in columns %}<td>{{row.get(k,'—')}}</td>{% endfor %}</tr>{% endfor %}</table></div></section>{% endif %}

@@ -9,11 +9,28 @@ ROOTS = (Path("/home/pzq/projects"), Path("/home/lsb"))
 HINTS = ("README.md", ".git", "logs", "debug_sum", "train.py", "pyproject.toml",
          "requirements.txt", "run", "runs", "data", "dataset", "deploy", "Dockerfile",
          "docker-compose.yml", "compose.yaml", "main.py", "tools", "scripts")
-BASE = "run/detect"
+BASE = "runs"
 
 
 def regular(path):
     return not path.is_symlink() and path.is_file()
+
+
+def experiments(root):
+    base = root / BASE
+    if base.resolve(strict=True) != base or not base.is_dir():
+        raise ValueError("Invalid runs root")
+    def fail(error):
+        raise error
+
+    found = []
+    for parent, dirs, files in os.walk(base, onerror=fail):
+        dirs[:] = [d for d in dirs if not d.startswith(".") and not (Path(parent) / d).is_symlink()]
+        if Path(parent) == base:
+            continue
+        if "results.png" in files and regular(Path(parent) / "results.png"):
+            found.append(str(Path(parent).relative_to(root)))
+    return found
 
 
 def head(project):
@@ -60,10 +77,8 @@ def scan(roots):
                             item["title"] = title[2:]
                 base = p / BASE
                 if base.is_dir() and base.resolve(strict=True) == base:
-                    hints.append(BASE)
-                    item["rows"] = sum(1 for d in base.iterdir() if not d.is_symlink()
-                                       and d.is_dir() and not d.name.startswith("."))
-            except (OSError, UnicodeError, RuntimeError):
+                    item["rows"] = len(experiments(p))
+            except (OSError, UnicodeError, ValueError, RuntimeError):
                 item["warning"] = "部分元数据无法读取，请复核"
     return projects
 

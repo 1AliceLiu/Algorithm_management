@@ -6,6 +6,7 @@ import stat
 import os
 import posixpath
 import secrets
+import socket
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -18,7 +19,7 @@ from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from psycopg.rows import dict_row
 from starlette.middleware.trustedhost import TrustedHostMiddleware
-from . import history
+from . import compare, history
 
 templates = Jinja2Templates(directory=Path(__file__).parent)
 catalog = Path("/catalog/projects.json")
@@ -57,6 +58,11 @@ app.mount("/fonts", StaticFiles(directory=Path(__file__).with_name("fonts")), na
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1"])
 
 
+@app.get("/viewer.js")
+def viewer_script():
+    return Response(Path(__file__).with_name("viewer.js").read_bytes(), media_type="text/javascript")
+
+
 @app.middleware("http")
 async def headers(request, call_next):
     response = await call_next(request)
@@ -89,6 +95,13 @@ def snapshot():
 
 def render(request, view, **data):
     snap = snapshot()
+    if view == "detail":
+        path = data["p"]["path"]
+        update = update_file(path)
+        if path in snap["projects"] and update.exists() and update.stat().st_mtime_ns > catalog.stat().st_mtime_ns:
+            source = import_snapshot(path).get("projects", {}).get(path, {})
+            if "rows" in source:
+                snap["projects"][path]["rows"] = len(source["rows"])
     return templates.TemplateResponse(request=request, name="index.html", context=dict(
         view=view, token=csrf, host=host, catalog=snap["projects"], stamp=snap["time"][:16], **data))
 
@@ -96,8 +109,7 @@ def render(request, view, **data):
 @app.get("/")
 def index(request: Request, q: str = "", task: str = "", owner: str = "", status: str = ""):
     with connect() as db:
-        rows = db.execute("""SELECT p.*, (SELECT count(DISTINCT run_id) FROM runs WHERE project_id=p.id) AS total
-                             FROM projects p WHERE status <> '待登记' ORDER BY id DESC""").fetchall()
+        rows = db.execute("""SELECT * FROM projects WHERE status <> '待登记' ORDER BY id DESC""").fetchall()
     items = [p for p in rows if (not status or status == p["status"])
              and (not owner or owner == (p["owner"] or "待核实"))
              and (not task or task in p["tasks"].split(","))
@@ -130,8 +142,7 @@ def new(request: Request, path: str = ""):
 @app.get("/projects/{key}")
 def project(request: Request, key: int, edit: bool = False, confirm: bool = False):
     with connect() as db:
-        p = db.execute("""SELECT p.*, (SELECT count(DISTINCT run_id) FROM runs WHERE project_id=p.id) AS total
-                          FROM projects p WHERE id=%s""", (key,)).fetchone()
+        p = db.execute("""SELECT * FROM projects WHERE id=%s""", (key,)).fetchone()
     if not p or p["status"] == "待登记":
         raise HTTPException(404, "项目不存在")
     if confirm:
@@ -139,11 +150,35 @@ def project(request: Request, key: int, edit: bool = False, confirm: bool = Fals
     return render(request, "form" if edit else "detail", p=p)
 
 
-def import_snapshot():
+def update_file(path):
+    return catalog.parent / "updates" / (hashlib.sha256(path.encode()).hexdigest() + ".json")
+
+
+def import_snapshot(path, refresh=False):
+    update = update_file(path)
+    full = catalog.with_name("imports.json")
     try:
-        snapshot = json.loads(catalog.with_name("imports.json").read_text())
-        return snapshot if snapshot.get("source") == "run/detect" else {}
+        if refresh:
+            with socket.socket(socket.AF_UNIX) as client:
+                client.settimeout(95)
+                client.connect(str(catalog.with_name("reimport.sock")))
+                client.sendall((update.stem + "\n").encode())
+                with client.makefile("rb") as stream:
+                    digest = stream.readline(66).strip()
+            if len(digest) != 64:
+                raise ValueError
+        latest = update if update.exists() and (
+            not full.exists() or update.stat().st_mtime_ns >= full.stat().st_mtime_ns) else full
+        raw = latest.read_bytes()
+        if refresh and hashlib.sha256(raw).hexdigest().encode() != digest:
+            raise ValueError
+        snap = json.loads(raw)
+        if snap.get("source") != "runs":
+            raise ValueError
+        return snap
     except (OSError, ValueError):
+        if refresh:
+            raise HTTPException(503, "重新扫描失败，请检查 runs/ 目录及扫描服务。未写入实验记录。")
         return {}
 
 
@@ -170,11 +205,13 @@ def results(request: Request, key: int, uid: str, line: int = 0, revision: int =
         p = db.execute("SELECT * FROM projects WHERE id=%s AND status <> '待登记'", (key,)).fetchone()
         if not p or (not revision and p["status"] == "已归档"):
             raise HTTPException(404)
-        source = import_snapshot().get("projects", {}).get(p["path"], {})
+        source = import_snapshot(p["path"]).get("projects", {}).get(p["path"], {})
         if revision:
             row = db.execute("SELECT payload FROM runs WHERE project_id=%s AND run_id=%s AND revision=%s",
                              (key, uid, revision)).fetchone()
-            item = row and row["payload"]
+            item = history.canonical(row["payload"]) if row else None
+            if item and item.get("directory") not in history.visible_dirs(source):
+                item = None
         else:
             item = next((r for r in source.get("rows", []) if r["line"] == line
                          and r.get("data", {}).get("run_id") == uid), None)
@@ -183,10 +220,12 @@ def results(request: Request, key: int, uid: str, line: int = 0, revision: int =
     # Batch images belong to the latest directory snapshot, outside the revision payload.
     directory = item.get("directory")
     batches = source.get("batches", {}).get(directory, {})
-    if revision and batches:
+    context = source.get("contexts", {}).get(directory, {})
+    if revision:
         current = next((r for r in source["rows"] if r.get("directory") == directory), {})
-        if any(item["files"].get(k) != current.get("files", {}).get(k) for k in ("config", "epochs")):
+        if item["files"] != current.get("files"):
             batches = {}
+            context = {}
     item = dict(item, figures={**item.get("figures", {}), **batches})
     if image:
         if not any(f.get("digest") == image for f in item.get("figures", {}).values()):
@@ -194,11 +233,59 @@ def results(request: Request, key: int, uid: str, line: int = 0, revision: int =
         return figure(image)
     epochs = item["metrics"].get("逐轮", [])
     columns = list(dict.fromkeys(k for row in epochs for k in row if k != "epoch"))
-    return render(request, "results", p=p, item=item, revision=revision, line=line, columns=columns)
+    return render(request, "results", p=p, item=item, revision=revision, line=line, columns=columns,
+                  detail=compare.describe(item, context))
+
+
+@app.get("/projects/{key}/compare")
+def comparison(request: Request, key: int, base: str = "", levels: str = ""):
+    with connect() as db:
+        p = db.execute("SELECT * FROM projects WHERE id=%s AND status <> '待登记'", (key,)).fetchone()
+        if not p:
+            raise HTTPException(404, "项目不存在")
+        snap = import_snapshot(p["path"])
+        source = snap.get("projects", {}).get(p["path"], {})
+        plan = history.preview(db, p, source)["plan"] if "rows" in source else []
+    options = compare.choices(p, source, plan)
+    filters = {k: sorted({o[k] for o in options}) for k in ("task", "group", "training", "evaluation")}
+    selected = {o["token"]: o for o in options}
+    if levels:
+        if levels not in selected:
+            raise HTTPException(409, "基线已变化，请刷新页面")
+        labels = {levels: "当前基线"}
+        for token, option in selected.items():
+            if token != levels:
+                labels[token] = compare.compare(selected[levels], option)["level"]
+        return labels
+    visible = [o for o in options if all(request.query_params.get(k, "") in ("", o[k]) for k in filters)]
+    error = source.get("error")
+    candidates = list(dict.fromkeys(request.query_params.getlist("candidate")))
+    runs, analyses = [], []
+    if base or candidates:
+        if len(request.query_params.getlist("base")) != 1:
+            error = "请选择一个基线实验。"
+        elif not candidates:
+            error = "请勾选至少一个对比实验。"
+        elif base not in selected or any(token not in selected for token in candidates):
+            error = "所选实验已变化或不可用，请重新选择。"
+        elif base in candidates:
+            error = "基线和对比必须选择不同的实验。"
+        else:
+            runs = [selected[base], *(selected[token] for token in candidates)]
+            analyses = [compare.compare(runs[0], run) for run in runs[1:]]
+    last = [run["item"]["metrics"].get("epochs.末轮", {}) for run in runs]
+    keys = sorted({k for row in last for k in row if k.startswith(("metrics/", "val/", "train/"))})
+    return render(request, "compare", p=p, options=visible, filters=filters, error=error,
+                  candidates=candidates, runs=runs, analyses=analyses, last=last, metric_keys=keys,
+                  sections=compare.evaluation_rows(analyses), labels=compare.LABELS,
+                  best=compare.best_values(last, keys),
+                  excluded=len(plan)-len(options),
+                  scanned=snap.get("time", "")[:19])
 
 
 @app.api_route("/projects/{key}/history", methods=["GET", "POST"])
-def experiments(request: Request, key: int, token: str = Form(""), digest: str = Form(""), batch: int = 0):
+def experiments(request: Request, key: int, token: str = Form(""), digest: str = Form(""),
+                action: str = Form("confirm"), batch: int = 0, refreshed: bool = False):
     writing = request.method == "POST"
     if writing and token != csrf:
         raise HTTPException(403, "页面已失效，请刷新")
@@ -206,20 +293,45 @@ def experiments(request: Request, key: int, token: str = Form(""), digest: str =
         p = db.execute("SELECT * FROM projects WHERE id=%s FOR UPDATE", (key,)).fetchone()
         if not p or p["status"] == "待登记":
             raise HTTPException(404, "项目不存在")
-        snap = import_snapshot()
+        if writing and p["status"] == "已归档":
+            raise HTTPException(409, "已归档项目只允许查看历史")
+        reimport = writing and action == "reimport"
+        scan_error = ""
+        try:
+            snap = import_snapshot(p["path"], refresh=reimport)
+        except HTTPException as exc:
+            if not reimport or exc.status_code != 503:
+                raise
+            scan_error = exc.detail
+            snap = import_snapshot(p["path"])
         source = snap.get("projects", {}).get(p["path"], {})
         available = "rows" in source and p["status"] != "已归档"
-        if writing:
+        if writing and not scan_error:
             if not available:
                 raise HTTPException(409, "当前项目没有可导入的快照")
-            job = history.confirm(db, p, source, digest)
-            return RedirectResponse(f"/projects/{key}/history?batch={job}", 303)
+            job = history.confirm(db, p, source, None if reimport else digest)
+            query = f"batch={job}" if job else "refreshed=true"
+            return RedirectResponse(f"/projects/{key}/history?{query}", 303)
         result = history.preview(db, p, source) if available else None
-        runs = db.execute("""SELECT * FROM runs WHERE project_id=%s
-                           ORDER BY run_id,revision DESC""", (key,)).fetchall()
+        if result:
+            for row, item in zip(result["plan"], source["rows"]):
+                if "data" in item:
+                    info = compare.describe(item, source.get("contexts", {}).get(item["directory"], {}))
+                    row.update(training=info["training"], evaluation=info["evaluation"])
+        runs = []
+        if p["status"] == "已归档":
+            runs = db.execute("""SELECT * FROM runs WHERE project_id=%s
+                               ORDER BY run_id,revision DESC""", (key,)).fetchall()
+            visible = history.visible_dirs(source)
+            runs = [dict(r, payload=v) for r in runs
+                    if (v := history.canonical(r["payload"])).get("directory") in visible]
         jobs = db.execute("SELECT * FROM import_jobs WHERE project_id=%s ORDER BY id DESC", (key,)).fetchall()
-    return render(request, "history", p=p, source=source, result=result, runs=runs,
-                  jobs=jobs, batch=batch, scanned=snap.get("time", "")[:16])
+    response = render(request, "history", p=p, source=source, result=result, runs=runs,
+                      jobs=jobs, batch=batch, refreshed=refreshed, scan_error=scan_error,
+                      scanned=snap.get("time", "")[:19])
+    if scan_error:
+        response.status_code = 503
+    return response
 
 
 @app.post("/projects/{key}/return")

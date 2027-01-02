@@ -31,7 +31,9 @@ def setup(db):
 def classify(row, previous):
     if not previous:
         return "新增", "首次登记"
-    if previous == row:
+    # Moving a row in the supplemental CSV does not change its experiment.
+    if dict(previous, data=dict(previous["data"], index_line=None)) == dict(
+            row, data=dict(row["data"], index_line=None)):
         return "跳过", "内容相同"
     for key in ("model", "dataset", "epochs", "lr0", "freeze", "device", "config", "task", "group", "date"):
         old = previous["data"].get(key)
@@ -43,16 +45,46 @@ def classify(row, previous):
             return "冲突", f"{key} 原有证据不可用"
         if key == "config" and info.get("sha256") and info["sha256"] != new.get("sha256"):
             return "冲突", "配置文件内容变化"
+    for name, image in previous.get("figures", {}).items():
+        if image.get("digest") and not row.get("figures", {}).get(name, {}).get("digest"):
+            return "冲突", f"{name} 原有图表不可用"
     for key, value in previous["parameters"].items():
         if "SHA-256" in key and value != row["parameters"].get(key):
             return "冲突", "权重报告摘要变化，请核对产物版本"
     return "更新", "保存新修订，保留旧记录"
 
 
+def visible_dirs(source):
+    return {row["directory"] for row in source.get("rows", []) if row.get("directory")}
+
+
+def canonical(payload):
+    """Map verified copies back to their runs/ source without modifying stored revisions."""
+    old = payload.get("directory", "")
+    source = payload.get("original", "")
+    if (not old.startswith("run/detect/") or not source.startswith("runs/")
+            or any(not part or part.startswith(".") for part in source.split("/"))):
+        return payload
+    result = dict(payload, directory=source)
+    del result["original"]
+    result["data"] = dict(payload["data"], config=source + "/args.yaml")
+    result["files"] = {
+        key: dict(info, path=source + info["path"][len(old):]) if info["path"].startswith(old + "/") else info
+        for key, info in payload["files"].items()
+    }
+    return result
+
+
 def preview(db, project, source):
     current = {r["run_id"]: r for r in db.execute(
         """SELECT DISTINCT ON (run_id) run_id,revision,payload FROM runs
            WHERE project_id=%s ORDER BY run_id,revision DESC""", (project["id"],))}
+    aliases = {}
+    for key, record in current.items():
+        payload = record["payload"] = canonical(record["payload"])
+        directory = payload.get("directory")
+        if directory and key != directory:
+            aliases.setdefault(directory, []).append(key)
     rows = source["rows"]
     counts = Counter(r["data"]["run_id"] for r in rows if "data" in r)
     plan = []
@@ -62,9 +94,10 @@ def preview(db, project, source):
         data = item.get("data", {})
         uid = data.get("run_id", "")
         training = evaluation = ""
-        index_id = data.get("index_id")
+        matches = aliases.get(uid, [])
+        index_id = matches[0] if matches else data.get("index_id")
         legacy = current.get(index_id)
-        ambiguous = False
+        ambiguous = len(matches) > 1
         if legacy and index_id != uid:
             old_dir = legacy["payload"].get("directory")
             if index_id in counts or uid in current or not old_dir or old_dir not in (uid, item.get("original")):
@@ -102,8 +135,10 @@ def preview(db, project, source):
 
 def confirm(db, project, source, digest):
     result = preview(db, project, source)
-    if digest != result["digest"]:
+    if digest is not None and digest != result["digest"]:
         raise HTTPException(409, "快照、项目或运行记录已更新，请重新预览")
+    if not result["changes"]:
+        return None
     receipt = dict(plan=result["plan"], counts=result["counts"])
     job = db.execute("""INSERT INTO import_jobs(project_id,source_hash,receipt)
                          VALUES (%s,%s,%s) RETURNING id""",

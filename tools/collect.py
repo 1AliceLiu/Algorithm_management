@@ -1,4 +1,4 @@
-"""Discover experiments only under run/detect. Indexes are optional evidence."""
+"""Discover experiments only under runs/. Indexes are optional evidence."""
 import csv
 import hashlib
 import io
@@ -7,13 +7,15 @@ import math
 import os
 import re
 import stat
+import runpy
+import sys
 import tempfile
 import yaml
 from datetime import datetime, timezone
 from pathlib import Path
 
-BASE = "run/detect"
-MIGRATED = {}
+scan = runpy.run_path(str(Path(__file__).with_name("scan.py")))
+BASE = scan["BASE"]
 COLUMNS = "run_id group task date model data dataset epochs lr0 freeze device status metrics_summary config summary results log weights".split()
 INDEX = "experiments/index.csv"
 LIMIT = 4 * 1024 * 1024
@@ -113,14 +115,16 @@ def plots(root, directory, cache, names=PLOTS):
             figures[name] = {"state": "未核验"}
         else:
             digest = hashlib.sha256(raw).hexdigest()
-            with tempfile.NamedTemporaryFile(dir=cache, delete=False) as tmp:
-                tmp.write(raw)
-            os.replace(tmp.name, cache / digest)
+            target = cache / digest
+            if not target.is_file() or target.stat().st_size != len(raw):
+                with tempfile.NamedTemporaryFile(dir=cache, delete=False) as tmp:
+                    tmp.write(raw)
+                os.replace(tmp.name, target)
             figures[name] = {"state": "可读", "digest": digest}
     return figures
 
 
-def evidence(root, record, directory, cache):
+def evidence(root, record, directory, cache, context):
     files, metrics, params = {}, {}, {}
     scenes = {}
     refs = {k: record[k] for k in ("summary", "config", "results", "log", "weights") if record.get(k)}
@@ -150,6 +154,17 @@ def evidence(root, record, directory, cache):
                     if doc.get("experiment_id") and re.fullmatch(r"[\w.-]+", doc.get("run_id", "")):
                         info["native_run"] = doc["run_id"]
                     train = doc.get("training", doc)
+                    if key == "summary":
+                        for field in ("status", "stop_reason", "git_commit", "started_at", "finished_at",
+                                      "environment", "gpu", "model_architecture", "dataset_version", "parent_version"):
+                            value = train.get(field, doc.get(field))
+                            if safe(value) and value:
+                                context[field] = value
+                        if train.get("early_stopped") is True:
+                            context["early_stopped"] = True
+                        if doc.get("model") == directory + "/weights/best.pt" and re.fullmatch(
+                                "[a-fA-F0-9]{64}", str(doc.get("model_sha256", ""))):
+                            context["best_hash"] = doc["model_sha256"]
                     for field in ("configured_epochs", "epochs_completed", "best_epoch"):
                         if isinstance(train.get(field), int):
                             params[field] = train[field]
@@ -180,6 +195,11 @@ def evidence(root, record, directory, cache):
                         if output_dir(root, doc["weights"]) != directory:
                             return {"error": "测试报告权重不匹配"}
                         metrics["test.overall"] = numbers(doc.get("overall", {}))
+                        if (doc["weights"].endswith(("/weights/best.pt", "/weights/last.pt"))
+                                and doc.get("split") == "test" and safe(doc.get("data")) and doc["data"]):
+                            actual = split_paths(root, {"dataset": doc["data"]}, None).get("配置测试集")
+                            if actual:
+                                context["test_path"] = actual
                         weights = {}
                     else:
                         weights = doc.get("weights", {})
@@ -224,13 +244,9 @@ def evidence(root, record, directory, cache):
 
 def output_dir(root, path):
     path = path.removeprefix(str(root) + "/").removeprefix("/workspace/").rstrip("/")
-    match = re.fullmatch(r"(?:runs/detect|run/detect|run)/([^/]+)(?:/weights/(?:best|last)\.pt|/results\.csv)?", path)
-    if not match:
-        return None
-    target = root / BASE / match[1]
-    original = root / path.split("/weights/")[0].removesuffix("/results.csv")
-    if original == target or MIGRATED.get(str(original)) == str(target):
-        return str(target.relative_to(root))
+    directory = re.sub(r"/(?:weights/(?:best|last)\.pt|results\.csv)$", "", path)
+    if directory.startswith("runs/") and not any(p.startswith(".") for p in directory.split("/")):
+        return directory
     return None
 
 
@@ -283,27 +299,100 @@ def supplements(root, directories, warnings):
     return matched, len(rows)
 
 
+def class_mapping(doc, spec, protocol, snapshot):
+    # This frozen legacy protocol declares class 0=head and class 1=helmet in protocol.md.
+    if (protocol, snapshot) == (
+        "46c2f271d7c4e5c115d2e46abe091c56e1ab934cbaa830585bfa5f2739201fa9",
+        "f4f00d4ef57066f1ea9ad60c0d0eabd965a6d670d0e04668fc42f7e87c78fb78",
+    ):
+        labels = ["head", "helmet"]
+    elif doc.get("protocol_sha256") == protocol and doc.get("manifest_sha256") == snapshot:
+        labels = spec.get("class_names")
+    else:
+        return None
+    if (not isinstance(labels, list) or not labels or not all(safe(v) and v for v in labels)
+            or len(set(labels)) != len(labels) or doc.get("class_names", labels) != labels):
+        return None
+    return labels
+
+
+def final_reports(root, contexts):
+    """Read only frozen evaluation metadata. No weights, samples or executable project code."""
+    exp = root / "experiments"
+    if exp.is_symlink() or not exp.is_dir():
+        return
+    try:
+        folders = sorted(exp.glob("final_eval_*"), reverse=True)
+    except OSError:
+        return
+    for folder in folders:
+        if folder.is_symlink() or not re.fullmatch(r"final_eval_\d{8}", folder.name):
+            continue
+        manifest = folder / "test_lists/manifest.json"
+        try:
+            raw = read(root, manifest, True)
+            spec = json.loads(raw)
+            protocol = read(root, folder / "protocol.md", True)
+            hashes = spec["list_sha256"]
+            if not protocol or not hashes or not all(re.fullmatch("[0-9a-f]{64}", v) for v in hashes.values()):
+                continue
+            snapshot = hashlib.sha256(raw).hexdigest()
+            protocol_hash = hashlib.sha256(protocol).hexdigest()
+            reports = sorted(folder.glob("eval_*.json"))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            continue
+        for report in reports:
+            if not re.fullmatch(r"eval_[\w-]+\.json", report.name) or not safe(report.name):
+                continue
+            try:
+                content = read(root, report, True)
+                doc = json.loads(content)
+                directory = output_dir(root, doc["model"])
+                if directory not in contexts or not doc["model"].endswith("/weights/best.pt"):
+                    continue
+                ctx = contexts[directory]
+                if (not ctx.get("best_hash") or doc.get("model_sha256") != ctx["best_hash"]
+                        or root / doc["test_lists_manifest"] != manifest):
+                    continue
+                params = doc["eval_params"]
+                thresholds = (params.get("conf"), params.get("iou"), doc.get("match_iou"),
+                              doc.get("detection_conf_for_subset_metrics"))
+                if not all(type(v) in (int, float) and 0 <= v <= 1 for v in thresholds):
+                    continue
+                if not all(type(params.get(k)) is int and params[k] > 0 for k in ("imgsz", "max_det")):
+                    continue
+                if any(doc.get(k) is None or doc[k] != spec.get(k) for k in (
+                        "eval_params", "detection_conf_for_subset_metrics", "match_iou")):
+                    continue
+                scores = doc["metrics"]
+                classes = class_mapping(doc, spec, protocol_hash, snapshot)
+                if not classes or any(list(v) != classes for k, v in scores.items() if k.endswith("_per_class")):
+                    continue
+                values = numbers(scores)
+                for k, sub in (("helmet_recall", "recall"), ("bare_head_recall", "recall"),
+                               ("soft_hat_as_helmet_rate", "soft_hat_as_helmet_rate"), ("dark_miss_rate", "value"),
+                               ("field_false_alarm_rate", "field_false_alarm_rate"), ("field_missed_alarm_rate", "value")):
+                    if isinstance(scores.get(k), dict):
+                        values[k] = numbers(scores[k]).get(sub)
+                ctx.setdefault("reports", []).append(dict(
+                    path=str(report.relative_to(root)), sha256=hashlib.sha256(content).hexdigest(),
+                    manifest=str(manifest.relative_to(root)), snapshot=snapshot,
+                    protocol=protocol_hash, classes=classes, scores=values))
+            except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):
+                continue
+
+
 def collect(root, cache=None):
-    base = root / BASE
-    if root.resolve(strict=True) != root or (root / "run").is_symlink() or base.is_symlink():
-        raise ValueError
-    directories = sorted(f"{BASE}/{p.name}" for p in base.iterdir()
-                         if not p.is_symlink() and p.is_dir() and not p.name.startswith("."))
-    rows, warnings = [], []
-    if (root / "runs/detect").exists():
-        warnings.append("已忽略旧目录 runs/detect/")
+    directories = scan["experiments"](root)
+    rows, warnings, contexts = [], [], {}
     matched, index_count = supplements(root, set(directories), warnings)
-    originals = {dst: src for src, dst in MIGRATED.items()}
-    for line, directory in enumerate(directories, 1):
+    for line, directory in enumerate(sorted(directories), 1):
         item = dict(line=line)
         rows.append(item)
         if not safe(directory):
             item["error"] = "目录名含敏感或非法内容"
             continue
         item["directory"] = directory
-        original = originals.get(str(root / directory))
-        if original:
-            item["original"] = str(Path(original).relative_to(root))
         data = dict(status="", dataset="")
         indexed = matched.get(directory, {})
         data.update(indexed)
@@ -311,10 +400,13 @@ def collect(root, cache=None):
             item["error"] = data["error"]
             continue
         data.update(run_id=directory, config=directory + "/args.yaml")
+        context = {}
         try:
             args = yaml.safe_load(read(root, data["config"], True))
             if not isinstance(args, dict):
                 raise ValueError
+            if args.get("split", "val") != "val":
+                context["non_val_split"] = True
             for key in ("model", "data", "epochs", "lr0", "freeze", "device", "task", "batch", "imgsz", "optimizer", "seed"):
                 if args.get(key) is not None and safe(str(args[key])):
                     data["dataset" if key == "data" else key] = str(args[key])
@@ -323,7 +415,7 @@ def collect(root, cache=None):
         except (ValueError, yaml.YAMLError, RecursionError):
             item["error"] = "args.yaml 格式异常或超限"
             continue
-        details = evidence(root, data, directory, cache)
+        details = evidence(root, data, directory, cache, context)
         if "error" in details:
             item.update(details)
             continue
@@ -338,16 +430,43 @@ def collect(root, cache=None):
                     if old != new and not (key == "dataset" and old / "data.yaml" == new):
                         item["conflict"] = f"索引与 args.yaml 的 {key} 不一致"
         item.update(data=data, **details)
+        best = details["parameters"].get("best SHA-256（报告值）")
+        if best:
+            context["best_hash"] = best
+        contexts[directory] = context
+    # Keep derived display fields out of the revision payload.
+    final_reports(root, contexts)
     batches = {r["directory"]: plots(root, r["directory"], cache, BATCHES)
                for r in rows if cache and "data" in r}
-    return dict(rows=rows, warnings=warnings, index_count=index_count, batches=batches,
+    return dict(rows=rows, warnings=warnings, index_count=index_count, batches=batches, contexts=contexts,
                 sha256=hashlib.sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest())
 
 
-if __name__ == "__main__":
-    migration = Path("runtime/detect-migration.json")
-    if migration.exists():
-        MIGRATED = json.loads(migration.read_text())
+def refresh_one(key):
+    # Only a catalog key crosses the socket. Never accept a filesystem path from the client.
+    projects = json.loads(Path("runtime/projects.json").read_text())["projects"]
+    path = next((p for p in projects if hashlib.sha256(p.encode()).hexdigest() == key), None)
+    if not path:
+        raise ValueError("Unknown project")
+    root = Path(path)
+    if root.resolve(strict=True) != root:
+        raise ValueError("Invalid project root")
+    update = Path("runtime/updates") / (key + ".json")
+    source = collect(root, Path("runtime/figures"))
+    snapshot = dict(source=BASE, time=datetime.now(timezone.utc).isoformat(), projects={path: source})
+    raw = json.dumps(snapshot, allow_nan=False).encode()
+    with tempfile.NamedTemporaryFile(dir=update.parent, delete=False) as tmp:
+        tmp.write(raw)
+    os.replace(tmp.name, update)
+    return hashlib.sha256(raw).hexdigest()
+
+
+if __name__ == "__main__" and sys.argv[1:] == ["--one"]:
+    try:
+        print(refresh_one(sys.stdin.readline(66).strip()))
+    except (OSError, ValueError, RuntimeError):
+        print("failed")
+elif __name__ == "__main__":
     old = Path("runtime/imports.json")
     previous = json.loads(old.read_text()) if old.exists() else {}
     sources = {}
@@ -356,9 +475,9 @@ if __name__ == "__main__":
         try:
             sources[path] = collect(root, Path("runtime/figures"))
         except FileNotFoundError:
-            sources[path] = {"error": "缺少 run/detect/，旧目录和索引不能单独导入。"}
+            sources[path] = {"error": "缺少 runs/，旧目录和索引不能单独导入。"}
         except PermissionError:
-            sources[path] = {"error": "无权读取 run/detect/"}
+            sources[path] = {"error": "无权读取 runs/"}
         except (OSError, ValueError, RuntimeError):
             sources[path] = {"error": "目录不可用或包含软链接，请复核"}
         if "error" in sources[path] and previous.get("source") == BASE:

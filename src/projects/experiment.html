@@ -5,7 +5,8 @@
 {% macro plot(r,name,title,line,revision) %}
 {% set f=r.get('figures',{}).get(name,{}) %}
 <figure><figcaption>{{title}}<small>{{name}}</small></figcaption>
-{% if f.digest %}{% set url='/projects/' ~ p.id ~ '/results?' ~ ({'uid':r.data.run_id,'line':line,'revision':revision,'image':f.digest}|urlencode) %}<a href="{{url}}" target="_blank" rel="noopener" title="新窗口查看原图"><img src="{{url}}" alt="{{title}} · {{r.data.run_id}}" loading="lazy"></a>
+{% if f.digest %}{% set url='/projects/' ~ p.id ~ '/results?' ~ ({'uid':r.data.run_id,'line':line,'revision':revision,'image':f.digest}|urlencode) %}
+<button type="button" class="zoom" aria-haspopup="dialog" title="点击放大"><img src="{{url}}" alt="{{title}} · {{r.data.run_id}}" loading="lazy"></button>
 {% else %}<p class="muted">{{f.state or '未关联训练目录'}}</p>{% endif %}</figure>
 {% endmacro %}
 
@@ -20,18 +21,18 @@
 </table>
 {% endmacro %}
 
-{% macro metrics(r) %}
+{% macro metrics(r, show_last=true) %}
 {% if r.data.metrics_summary %}
 <h3>metrics_summary · 索引摘要</h3><small>来自 experiments/index.csv 的文字摘要，按原文展示。</small>
 <table><thead><tr><th>指标</th><th>记录值</th></tr></thead>
 {% for part in r.data.metrics_summary.split(';') if part.strip() %}{% set pair=part.partition('=') %}
 <tr><td>{{pair[0]}}</td><td>{{pair[2] or '-'}} </td></tr>{% endfor %}</table>{% else %}<table><tr><th>metrics_summary</th><td>-</td></tr></table>{% endif %}
-{% for k,v in r.metrics.items() if v is mapping and v and not k.endswith('.eval_params') and k!='逐轮' %}
+{% for k,v in r.metrics.items() if v is mapping and v and not k.endswith('.eval_params') and k!='逐轮' and (show_last or k!='epochs.末轮') %}
 {% set src=k.split('.')[0] %}
 <h3>{{k}}</h3><small>来源 · {{r.files.get(src,{}).get('path','待核实')}}{% if '.' in k %} → {{k.split('.')[1]}}{% endif %}</small>
-<table><thead><tr><th>原始指标</th><th>数值</th><th>评估范围</th></tr></thead>
+<table><thead><tr><th>原始指标</th><th>数值</th>{% if k!='epochs.末轮' %}<th>评估范围</th>{% endif %}</tr></thead>
 {% for name,value in v.items() %}<tr><td>{{name}}</td><td>{{value if value is not none else '未计算'}}</td>
-<td>{% if name.startswith('old_scene') %}{{'V6 验证集' if r.get('scenes',{}).old_scene else '旧场景 · 待核实'}}{% elif name.startswith('new_scene') %}{{'new_test.csv 独立测试' if r.get('scenes',{}).new_scene else '新场景 · 待核实'}}{% elif k.endswith('best_val') %}验证集{% else %}{{'训练日志末轮' if k=='epochs.末轮' else '见来源报告'}}{% endif %}</td></tr>{% endfor %}</table>
+{% if k!='epochs.末轮' %}<td>{% if name.startswith('old_scene') %}{{'V6 验证集' if r.get('scenes',{}).old_scene else '旧场景 · 待核实'}}{% elif name.startswith('new_scene') %}{{'new_test.csv 独立测试' if r.get('scenes',{}).new_scene else '新场景 · 待核实'}}{% elif k.endswith('best_val') %}验证集{% else %}见来源报告{% endif %}</td>{% endif %}</tr>{% endfor %}</table>
 {% endfor %}
 <small>保留原始数值，未注明的单位和计算条件待核实。未计算不计为 0。</small>
 {% endmacro %}
@@ -46,6 +47,6 @@
 <tr><th>训练目录</th><td>{{r.directory or '待核实'}}</td></tr></table>
 <h3>关联产物</h3><table><tr><th>类型</th><th>状态</th><th>文件 / SHA-256</th></tr>
 {% for k,f in r.files.items() %}<tr><td>{{k}}</td><td>{{f.state}}</td><td>{{f.path}}<small>{{f.native_run}} {{f.sha256}}</small></td></tr>{% endfor %}</table>
-{{metrics(r)}}
+{{metrics(r, show_last=false)}}
 </details>
 {% endmacro %}

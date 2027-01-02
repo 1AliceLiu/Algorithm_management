@@ -1,0 +1,14 @@
+[Service]
+User=nobody
+Group=nogroup
+WorkingDirectory=/home/lsb/Algorithm_management
+ExecStart=/usr/bin/flock -s runtime/figures /usr/bin/python3 -I -B tools/collect.py --one
+StandardInput=socket
+StandardOutput=socket
+RuntimeMaxSec=90
+ProtectSystem=strict
+ReadWritePaths=/home/lsb/Algorithm_management/runtime/updates /home/lsb/Algorithm_management/runtime/figures
+PrivateNetwork=yes
+NoNewPrivileges=yes
+MemoryMax=768M
+UMask=0077

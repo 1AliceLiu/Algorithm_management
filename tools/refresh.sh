@@ -6,6 +6,9 @@ tmp=$(mktemp runtime/scan.XXXXXX)
 trap 'rm -f "$tmp"' EXIT
 if [ "${1:-}" = "--imports" ]; then
     install -d -m 700 -o nobody -g nogroup runtime/figures
+    # Hold the exclusive lock until the full snapshot has been published.
+    exec 9<runtime/figures
+    flock -x 9
     runuser -u nobody -- python3 -I -B tools/collect.py > "$tmp"
     chown root:nogroup "$tmp"
     chmod 640 "$tmp"

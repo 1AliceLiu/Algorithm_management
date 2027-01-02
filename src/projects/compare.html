@@ -1,0 +1,91 @@
+{% from 'experiment.html' import result_link, plot with context %}
+{% macro value(v) %}{{v if v is not none and v != '' else '—'}}{% endmacro %}
+{% macro identity(o) %}
+<b>{{o.name}}</b>
+<small>{{'修订 ' ~ o.revision if o.revision else '预览 · 未入库的结果'}} · {{o.task}} · {{o.group}}</small>
+{% if o.baseline %}<mark>历史基线</mark>{% endif %}
+{% if o.context.reports %}<mark>固定清单评测</mark>{% endif %}
+{{result_link(o.item,o.line,o.revision)}}
+{% endmacro %}
+{% macro run_label(i) %}{{'基线' if i == 0 else '对比 ' ~ i}}{% endmacro %}
+{% macro columns(title) %}
+<thead><tr><th>{{title}}</th>{% for o in runs %}
+<th scope="col">{{run_label(loop.index0)}}<small>{{o.name}}</small></th>
+{% endfor %}</tr></thead>
+{% endmacro %}
+<div class="compare">
+<div class="bar"><h1>{{p.name}} · 实验对比</h1><a class="push" href="/projects/{{p.id}}/history">← 历史实验</a></div>
+{% if error %}<section role="alert">{{error}}</section>{% endif %}
+{% if runs %}
+{% set a=runs[0] %}
+<div class="bar"><h2>指标对比 · {{analyses|length}} 项</h2><a href="#parameters">训练参数</a><a href="#curves">训练曲线</a><a class="push" href="#choose">重新选择 ↓</a></div>
+<section class="records" id="evaluation">
+<div class="matrix"><table style="min-width:{{120 + 200 * runs|length}}px">
+<thead><tr><th>实验</th>{% for o in runs %}
+<th scope="col"><small>{{'基线实验' if loop.first else run_label(loop.index0)}}</small>
+{% if not loop.first %}
+<a class="btn" href="?base={{o.token}}{% for t in candidates %}&amp;candidate={{a.token if t==o.token else t}}{% endfor %}{% for k in filters if params.get(k) %}&amp;{{k}}={{params.get(k)|urlencode}}{% endfor %}" aria-label="交换基线和对比实验 {{loop.index0}}">⇄ 交换</a>
+{% endif %}</th>{% endfor %}</tr></thead>
+<tr><th scope="row">目录与来源</th>{% for o in runs %}<td>{{identity(o)}}</td>{% endfor %}</tr>
+<tr><th scope="row">对比等级</th><td>基线</td>
+{% for analysis in analyses %}<td>{{analysis.level}}</td>{% endfor %}</tr>
+{% for (title,source,path),section in sections.items() %}
+<tr><th scope="row">{{title}}</th>
+{% if section.reports %}
+{% for o in runs %}{% set r=section.reports.get(loop.index0) %}
+<td>{% if r %}<details><summary>评估报告与协议</summary>
+<small>{{r.path}}<br>报告 SHA-256 · {{r.sha256}}<br>{{o.item.directory}}/weights/best.pt<br>权重 SHA-256（报告值） · {{o.context.best_hash}}</small>
+<small>{{r.manifest}}<br>清单 SHA-256 · {{r.snapshot}}<br>protocol.md SHA-256 · {{r.protocol}}</small></details>{% else %}—{% endif %}</td>
+{% endfor %}
+{% else %}
+<td colspan="{{runs|length}}">{{source}}{% if source=='epochs.末轮' %} · results.csv{% elif source=='test.overall' %} · test_metrics.json{% endif %}<small>{{path}}</small></td>
+{% endif %}</tr>
+{% for key,cells in section.metrics.items() %}
+<tr><th scope="row">{% if key in labels %}{{labels[key]}}<small>{{key}}</small>{% else %}{{key}}{% endif %}</th>
+{% for cell in cells %}
+<td class="numeric{% if cell and cell[2]=='退化' %} diff{% endif %}">
+{% if cell %}{% set score,delta,trend=cell %}
+{{'%.3f%%'|format(score*100) if score is number else '未计算'}}
+{% if not loop.first %}<small>{{'%+.3f 个百分点'|format(delta) if delta is not none else '—'}} {{trend or ''}}</small>{% endif %}
+{% else %}—{% endif %}</td>
+{% endfor %}</tr>
+{% endfor %}
+{% endfor %}
+</table></div>
+</section>
+<section class="records" id="parameters"><h2>训练参数与数据</h2>
+<div class="matrix"><table>{{columns('字段')}}
+{% for key,v in a.fields.items() %}
+<tr><th scope="row">{{key}}</th>{% for o in runs %}<td{% if o.fields[key]!=v %} class="diff"{% endif %}>{{value(o.fields[key])}}</td>{% endfor %}</tr>
+{% endfor %}</table></div></section>
+<section class="records" id="curves"><h2>训练曲线</h2>
+<div class="plots">{% for o in runs %}{{plot(o.item,'results.png',run_label(loop.index0) ~ ' · ' ~ o.name,o.line,o.revision)}}{% endfor %}</div>
+<h3>训练日志末轮</h3>
+<div class="matrix"><table>{{columns('原始指标')}}
+{% for k in ['epoch']+metric_keys %}<tr><th scope="row">{{k}}</th>
+{% for row in last %}{% set v=row.get(k) %}<td class="numeric">{% if k in best and v is number and v is not boolean and v==best[k] %}<strong>{{v}}</strong>{% else %}{{value(v)}}{% endif %}</td>{% endfor %}
+</tr>{% endfor %}</table></div>
+</section>
+{% endif %}
+<section class="records" id="choose">
+<div class="bar"><h2>选择实验 · {{options|length}}</h2><small class="push">{{scanned or '暂无快照'}} UTC</small></div>
+<form class="bar">
+{% for key,label in [('task','任务'),('group','实验组'),('training','训练状态'),('evaluation','评估状态')] %}
+<select name="{{key}}" aria-label="{{label}}"><option value="">全部{{label}}</option>
+{% for v in filters[key] %}<option {{'selected' if params.get(key)==v}}>{{v}}</option>{% endfor %}</select>
+{% endfor %}<button>筛选</button><a href="/projects/{{p.id}}/compare">重置</a>
+</form>
+{% if excluded %}<small>已排除 {{excluded}} 项</small>{% endif %}
+{% if options %}
+<form>
+{% for key in filters if params.get(key) %}<input type="hidden" name="{{key}}" value="{{params.get(key)}}">{% endfor %}
+<table class="picker"><thead><tr><th>实验目录 / 来源</th><th style="width:23%">训练 / 评估</th><th class="pick">基线</th><th class="pick">对比</th></tr></thead>
+{% for o in options %}
+<tr><td>{{identity(o)}}<small data-level="{{o.token}}"></small></td><td>{{o.training}}<small>{{o.evaluation}}</small></td>
+<td class="pick"><input type="radio" name="base" value="{{o.token}}" aria-label="基线 · {{o.name}}" required {{'checked' if params.get('base')==o.token}}></td>
+<td class="pick"><input type="checkbox" name="candidate" value="{{o.token}}" aria-label="对比 · {{o.name}}" {{'checked' if o.token in candidates}}></td>
+</tr>{% endfor %}</table>
+<div class="bar sticky"><button {% if options|length < 2 %}disabled{% endif %}>开始对比</button>
+{% if options|length < 2 %}<small>至少需要两次实验</small>{% endif %}</div></form>
+{% else %}<p>当前没有可选实验</p>{% endif %}
+</section></div>

@@ -40,11 +40,36 @@ th{background:#f1f6f6;}h3{margin:24px 0 6px;font-size:18px}
 figure{margin:14px 0;border:1px solid #dae5e6;border-radius:10px;overflow:hidden;background:white}
 figcaption{padding:12px 16px 0;font-weight:600;border-top:1px solid #ddd}
 figure img{display:block;width:100%;height:auto;cursor:zoom-in}figure p{padding:0 16px}
+.zoom{display:block;width:100%;padding:0;border:0;border-radius:0}
+.zoom:focus-visible{outline-offset:-3px}
+html:has(#viewer[open]){overflow:hidden}
+#viewer{border:0;padding:0;max-width:none;max-height:none}
+#viewer::backdrop{background:rgb(0 0 0 / 78%)}
+#viewer img{display:block;width:94vw;max-height:92dvh;object-fit:contain}
+#viewer button{position:absolute;right:6px;top:6px;background:white;color:black}
 .scroll{overflow:auto;max-height:65vh}.scroll table{table-layout:auto;white-space:nowrap}.scroll th{position:sticky;top:0}
 @media(min-width:801px){.training{grid-template-columns:repeat(3,minmax(0,1fr))}}
 @media(max-width:800px){.plots,.data-pair{grid-template-columns:1fr}section{padding:10px}.records td,.records th{padding:6px;font-size:13px}}
+.compare .pick{width:72px;text-align:center}
+.compare .pick input{width:19px;height:19px;accent-color:#000;cursor:pointer}
+.compare .matrix{overflow:auto;max-height:70vh}
+.compare .matrix table{table-layout:auto}
+.compare .matrix tr>:not(:first-child){min-width:170px}
+.compare .matrix th:first-child{position:sticky;left:0;min-width:105px}
+.compare .matrix thead th{position:sticky;top:0;z-index:1}
+.compare .matrix thead th:first-child{z-index:2}
+.compare .diff{background:#f3f3f3}
+.compare tr:has(input:checked){background:#eee}
+.compare .numeric{text-align:right;font-variant-numeric:tabular-nums}
+#evaluation table{table-layout:fixed}
+#evaluation th:first-child{width:120px}
+#evaluation thead small{display:inline-block;margin:4px 8px 4px 0}
+#evaluation .btn{display:inline-block;padding:2px 8px}
+.compare .numeric strong{font-weight:700}
+.compare .sticky{position:sticky;bottom:0;background:white;border-top:1px solid #ccc;padding:12px 0}
+@media(max-width:650px){.compare .pick{width:48px}.compare .picker th:first-child{width:44%}}
 </style>
-<header><nav><strong>ESG</strong><a href="/">项目管理</a><a href="/scan">扫描候选</a><small>{{ host }} · P0.2</small></nav></header>
+<header><nav><strong>ESG</strong><a href="/">项目管理</a><a href="/scan">扫描候选</a><small>{{ host }} · P0.4</small></nav></header>
 <main>
 {% set states=['待核实','研发中','维护中','已归档'] %}
 {% set params=request.query_params %}
@@ -56,10 +81,10 @@ figure img{display:block;width:100%;height:auto;cursor:zoom-in}figure p{padding:
 <select name="{{key}}" aria-label="{{label}}"><option value="">全部{{label}}</option>{% for v in options %}<option {{'selected' if params.get(key)==v}}>{{v}}</option>{% endfor %}</select>
 {% endfor %}<button>筛选</button><a href="/">重置</a></form></section>
 <section>{% if items %}
-<table><thead><tr>{% for h in ['项目 / 编码','任务类型','负责人','候选目录数','已导入运行','已核实模型','项目状态','操作'] %}<th>{{h}}</th>{% endfor %}</tr></thead>
+<table><thead><tr>{% for h in ['项目 / 编码','任务类型','负责人','已核实模型','项目状态','操作'] %}<th>{{h}}</th>{% endfor %}</tr></thead>
 {% for x in items %}<tr><td><a href="/projects/{{ x.id }}"><b>{{ x.name }}</b></a><small>{{x.code}}</small></td>
-<td>{{x.tasks}}</td><td>{{x.owner or '待核实'}}</td><td>{{stats(catalog.get(x.path,{}))}}</td><td><a href="/projects/{{x.id}}/history">{{x.total}} · 实验</a></td><td>未接入</td><td><mark>{{x.status}}</mark></td>
-<td><a class="danger" href="/projects/{{x.id}}?confirm=true" aria-label="删除 {{x.name}}">删除</a></td></tr>{% endfor %}</table>
+<td>{{x.tasks}}</td><td>{{x.owner or '待核实'}}</td><td>未接入</td><td><mark>{{x.status}}</mark></td>
+<td><a href="/projects/{{x.id}}/history">历史实验</a>　<a class="danger" href="/projects/{{x.id}}?confirm=true" aria-label="删除 {{x.name}}">删除</a></td></tr>{% endfor %}</table>
 {% else %}<div class="empty"><h2>{{'没有匹配的项目' if rows else '从第一个项目开始'}}</h2><p class="muted">候选只展示来源线索，确认登记后才会加入台账。</p><a class="btn" href="/scan">查看扫描候选 →</a></div>{% endif %}</section>
 {% elif view=='scan' %}
 <div class="bar"><h1>扫描候选</h1><a class="push" href="/">返回总览</a></div>
@@ -74,6 +99,8 @@ figure img{display:block;width:100%;height:auto;cursor:zoom-in}figure p{padding:
 {% include 'history.html' %}
 {% elif view=='results' %}
 {% include 'results.html' %}
+{% elif view=='compare' %}
+{% include 'compare.html' %}
 {% elif view=='confirm' %}
 <h1>确认从项目管理中删除？</h1>
 <section><h2>{{p.name}} · {{p.code}}</h2><code>{{p.path}}</code>
@@ -103,6 +130,11 @@ figure img{display:block;width:100%;height:auto;cursor:zoom-in}figure p{padding:
 {% for k,l in [('code','项目编码'),('owner','负责人'),('category','业务分类'),('tasks','任务类型'),('framework','框架'),('tags','标签'),('host','主机'),('path','目录'),('git_ref','登记 Git 引用'),('created_at','创建时间')] %}
 <div><small>{{l}}</small>{{p[k] or '待核实'}}</div>{% endfor %}</div></section>
 <section class="grid"><div><small>数据引用 · 目录线索</small>{% for h in m.hints if h in ['data','dataset'] %}{{h}}/ {% else %}待核实{% endfor %}</div>
-<div><small>实验候选目录数</small>{{stats(m)}}</div><div><small>已导入运行 · {{p.total}}</small><a href="/projects/{{p.id}}/history">历史实验与导入 →</a></div><div><small>已核实模型版本</small>未接入</div><div><small>评估报告</small>未接入</div><div><small>已知部署记录</small>待核实</div></section>
+<div><small>实验候选目录数</small>{{stats(m)}}</div><div><a href="/projects/{{p.id}}/history">历史实验与导入 →</a></div><div><small>已核实模型版本</small>未接入</div><div><a href="/projects/{{p.id}}/compare">实验对比 →</a></div><div><small>已知部署记录</small>待核实</div></section>
 {% endif %}
-</main></html>
+</main>
+{% if view in ('history','results','compare') %}
+<dialog id="viewer" aria-label="图片预览"><img alt=""><button type="button" aria-label="关闭图片预览">×</button></dialog>
+<script src="/viewer.js"></script>
+{% endif %}
+</html>
